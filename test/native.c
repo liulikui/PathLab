@@ -1,0 +1,42 @@
+#include "pathlab/pathlab.h"
+#include "lab_tasks.h"
+
+static void count_event(pl_event event, void* context) {
+    if (event.type == PL_EXPAND) ++*(int*)context;
+}
+
+int pathlab_test_c(pathlab_lab_write write, void* user) {
+    pl_grid* grid = pl_grid_create(10, 10, 1);
+    pl_point start = {0, 0, 0}, goal = {9, 9, 0};
+    int expanded = 0;
+    pl_options options = {PL_JPS, 0, count_event, &expanded};
+    pl_result* result = pl_grid_search(grid, start, goal, &options);
+    pl_point last = {0, 0, 0};
+    int ok = pl_result_status(result) == PL_FOUND && pl_result_cost(result) == 126 &&
+        expanded == 2 && pl_result_path_size(result) == 10 &&
+        pl_result_path_at(result, 9, &last) && last.x == 9 && last.y == 9;
+    pl_result_destroy(result);
+    pl_hierarchy_options hierarchy_options = pl_hierarchy_default_options();
+    hierarchy_options.sector_size = 4;
+    hierarchy_options.mma_crossing = PL_CROSSING_MEDIAN;
+    pl_hierarchy* hierarchy = pl_hierarchy_create_with_options(grid, PL_MMA, &hierarchy_options);
+    pl_grid_destroy(grid);
+    result = pl_hierarchy_search(hierarchy, start, goal, 0, 0, 0);
+    ok = ok && pl_hierarchy_node_count(hierarchy) == 9 &&
+        pl_result_status(result) == PL_FOUND && pl_result_stats(result).abstract_expanded > 0;
+    pl_result_destroy(result);
+    pl_hierarchy_destroy(hierarchy);
+
+    pl_rts_map* map = pl_rts_create(10, 10);
+    pl_unit unit = {1, start, PL_GROUND, 0};
+    pl_squad* squad = pl_squad_create(map, &unit, 1);
+    pl_rts_destroy(map);
+    ok = ok && pl_squad_command(squad, goal) && pl_squad_step(squad) && pl_squad_tick(squad) == 1;
+    pl_squad_destroy(squad);
+    if (!ok) {
+        write("PathLab C API tests failed\n", user);
+        return 1;
+    }
+    write("PathLab C API tests passed: JPS, hierarchy and RTS\n", user);
+    return 0;
+}

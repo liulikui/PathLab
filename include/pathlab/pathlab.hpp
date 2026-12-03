@@ -1,0 +1,234 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace pathlab {
+namespace detail { class JumpSearch; }
+
+using Cell = std::int32_t;
+using Cost = std::uint32_t;
+inline constexpr Cell no_cell = -1;
+inline constexpr Cost infinite_cost = UINT32_MAX;
+
+struct Point {
+    int x = 0, y = 0, z = 0;
+};
+
+struct Edge {
+    Cell cell;
+    Cost cost;
+};
+
+struct Edges {
+    std::array<Edge, 26> values{};
+    int count = 0;
+    void add(Cell cell, Cost cost) { values[count++] = {cell, cost}; }
+    const Edge* begin() const { return values.data(); }
+    const Edge* end() const { return values.data() + count; }
+};
+
+class Graph {
+public:
+    virtual ~Graph() = default;
+    virtual Cell size() const noexcept = 0;
+    virtual Cell id(Point point) const noexcept = 0;
+    virtual Point point(Cell cell) const noexcept = 0;
+    virtual bool open(Cell cell) const noexcept = 0;
+    virtual Edges neighbors(Cell cell) const noexcept = 0;
+    Cost estimate(Cell from, Cell to) const noexcept;
+};
+
+class Grid final : public Graph {
+public:
+    Grid(int width, int height, int depth = 1);
+    int width() const noexcept { return width_; }
+    int height() const noexcept { return height_; }
+    int depth() const noexcept { return depth_; }
+    Cell size() const noexcept override { return static_cast<Cell>(blocked_.size()); }
+    Cell id(Point point) const noexcept override;
+    Point point(Cell cell) const noexcept override;
+    bool open(Cell cell) const noexcept override;
+    void set_blocked(Point point, bool blocked = true);
+    Grid with_clearance(int radius) const;
+    Grid with_footprint(int side) const;
+    Cell neighbor(Cell cell, int dx, int dy, int dz = 0) const noexcept;
+    Edges neighbors(Cell cell) const noexcept override;
+
+private:
+    friend class detail::JumpSearch;
+    std::pair<Cell, std::uint32_t> jump_ray(Cell from, int dx, int dy, Cell goal) const noexcept;
+    int width_, height_, depth_;
+    std::vector<std::uint8_t> blocked_;
+    std::vector<std::uint64_t> rows_, columns_;
+};
+
+enum class Algorithm { astar, dijkstra, jps, flow };
+enum class SearchStatus { unreachable, found, budget_exhausted };
+enum class EventType { discover, expand, scan, jump, abstract_discover, abstract_expand, refine };
+
+struct Event {
+    EventType type;
+    Cell cell;
+    Cell parent = no_cell;
+    Cost cost = infinite_cost;
+};
+
+struct SearchOptions {
+    Algorithm algorithm = Algorithm::astar;
+    std::uint64_t max_expanded = 0;
+    std::function<void(const Event&)> on_event;
+    bool trace_scans = true;
+};
+
+struct SearchStats {
+    std::uint64_t expanded = 0, scanned = 0, jumps = 0;
+    std::uint64_t abstract_expanded = 0, refined = 0;
+};
+
+struct SearchResult {
+    SearchStatus status = SearchStatus::unreachable;
+    Cost cost = infinite_cost;
+    std::vector<Point> path;
+    SearchStats stats;
+    // Populated for completed flow queries. Entries index the graph by cell ID.
+    std::vector<Cost> distances;
+    std::vector<Cell> next;
+};
+
+SearchResult search(const Graph& graph, Point start, Point goal, const SearchOptions& options = {});
+
+enum class Abstraction { hpa, mma };
+enum class HpaPortals { adaptive, midpoint, interval };
+enum class MmaRepresentative { sector_center, centroid };
+enum class MmaCrossing { nearest, median };
+
+struct HierarchyOptions {
+    int sector_size = 32;
+    HpaPortals hpa_portals = HpaPortals::adaptive;
+    int hpa_wide_entrance = 6;
+    int hpa_portal_stride = 8;
+    MmaRepresentative mma_representative = MmaRepresentative::sector_center;
+    MmaCrossing mma_crossing = MmaCrossing::nearest;
+};
+struct HierarchyPlan {
+    SearchStatus status = SearchStatus::unreachable;
+    std::vector<Point> waypoints;
+};
+
+class Hierarchy {
+public:
+    // Owns a snapshot. Rebuild after editing static obstacles.
+    Hierarchy(const Grid& grid, Abstraction method, int sector_size = 32);
+    Hierarchy(const Grid& grid, Abstraction method, const HierarchyOptions& options);
+    ~Hierarchy();
+    Hierarchy(Hierarchy&&) noexcept;
+    Hierarchy& operator=(Hierarchy&&) noexcept;
+    std::size_t node_count() const noexcept;
+    std::size_t edge_count() const noexcept;
+    SearchResult find(Point start, Point goal, std::uint64_t max_abstract_expansions = 0,
+                      const std::function<void(const Event&)>& on_event = {}) const;
+    HierarchyPlan plan(Point start, Point goal, std::uint64_t budget = 0) const;
+    SearchResult refine(Point from, Point to) const;
+
+private:
+    struct Implementation;
+    std::unique_ptr<Implementation> impl_;
+};
+
+enum class Layer { ground, air };
+struct Tile {
+    std::uint8_t height = 0;
+    bool ramp = false, ground = false, air = false;
+};
+enum class RtsAlgorithm { astar, dijkstra, jps, flow, hpa, mma };
+struct RtsOptions {
+    RtsAlgorithm algorithm = RtsAlgorithm::astar;
+    HierarchyOptions hierarchy{};
+    std::uint64_t max_expanded = 0;
+    bool incremental_hierarchy = false;
+    bool shared_unit_occupancy = false;
+    bool profile_timeline = false;
+};
+
+class RtsMap {
+public:
+    RtsMap(int width, int height);
+    const Grid& grid() const noexcept { return grid_; }
+    std::uint64_t revision() const noexcept { return revision_; }
+    Tile tile(Point point) const;
+    void set_tile(Point point, Tile tile);
+    void set_footprint(std::int32_t key, const std::vector<Point>& cells,
+                       bool ground = true, bool air = false);
+    void remove_footprint(std::int32_t key);
+    std::vector<Cell> footprint_cells(Point point, int radius) const;
+    std::vector<Cell> footprint_cells_side(Point point, int side) const;
+    std::unique_ptr<Graph> graph(Layer layer = Layer::ground, int radius = 0,
+                                 const std::vector<Cell>& occupied = {}, int footprint_side = 0) const;
+    SearchResult route(Point start, Point goal, Layer layer = Layer::ground, int radius = 0,
+                       const RtsOptions& options = {}) const;
+
+private:
+    struct Footprint {
+        std::vector<Cell> cells;
+        bool ground, air;
+    };
+    Grid grid_;
+    std::shared_ptr<std::vector<Tile>> tiles_;
+    std::size_t elevated_cells_ = 0;
+    std::map<std::int32_t, Footprint> footprints_;
+    std::uint64_t revision_ = 0;
+};
+
+struct Unit {
+    std::int32_t id;
+    Point position;
+    Layer layer = Layer::ground;
+    int radius = 0;
+    int footprint_side = 0;
+};
+
+struct UnitState {
+    Unit unit;
+    std::optional<Point> goal;
+    std::vector<Point> path;
+    std::optional<Point> target;
+    std::vector<Point> waypoints;
+    std::size_t next_waypoint = 0;
+    struct Profile { std::uint64_t calls = 0, elapsed_ns = 0; };
+    std::map<std::string, Profile> performance;
+    struct ProfileSample { std::uint64_t tick; Profile total; };
+    std::vector<ProfileSample> profile_timeline;
+};
+
+class Squad {
+public:
+    // The map must outlive the squad. Change it only between calls.
+    Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& options = {});
+    void command(Point target);
+    void command(Point target, const std::vector<std::int32_t>& selected_ids);
+    void step();
+    bool set_unit_footprint(std::int32_t id, int side);
+    std::uint64_t tick() const noexcept { return tick_; }
+    const std::vector<UnitState>& units() const noexcept { return units_; }
+
+private:
+    const RtsMap& map_;
+    std::vector<UnitState> units_;
+    RtsOptions options_;
+    std::size_t occupancy_group(Layer layer) const noexcept;
+    void plan(const std::vector<std::int32_t>& selected_ids);
+    void refine(UnitState& state, const Graph& graph);
+    std::map<std::pair<Layer, int>, std::unique_ptr<Hierarchy>> indexes_;
+    std::uint64_t index_revision_ = 0;
+    std::uint64_t tick_ = 0, command_revision_ = 0;
+};
+
+} // namespace pathlab

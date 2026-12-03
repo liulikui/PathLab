@@ -1,0 +1,104 @@
+#ifndef PATHLAB_PATHLAB_H
+#define PATHLAB_PATHLAB_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct pl_grid pl_grid;
+typedef struct pl_result pl_result;
+typedef struct pl_hierarchy pl_hierarchy;
+typedef struct pl_rts_map pl_rts_map;
+typedef struct pl_squad pl_squad;
+
+typedef struct { int32_t x, y, z; } pl_point;
+typedef enum { PL_ASTAR, PL_DIJKSTRA, PL_JPS, PL_FLOW } pl_algorithm;
+typedef enum { PL_UNREACHABLE, PL_FOUND, PL_BUDGET_EXHAUSTED } pl_search_status;
+typedef enum { PL_DISCOVER, PL_EXPAND, PL_SCAN, PL_JUMP, PL_ABSTRACT_DISCOVER, PL_ABSTRACT_EXPAND, PL_REFINE } pl_event_type;
+typedef enum { PL_HPA, PL_MMA } pl_abstraction;
+typedef enum { PL_PORTALS_ADAPTIVE, PL_PORTALS_MIDPOINT, PL_PORTALS_INTERVAL } pl_hpa_portals;
+typedef enum { PL_REGION_SECTOR_CENTER, PL_REGION_CENTROID } pl_mma_representative;
+typedef enum { PL_CROSSING_NEAREST, PL_CROSSING_MEDIAN } pl_mma_crossing;
+typedef struct {
+    int32_t sector_size;
+    pl_hpa_portals hpa_portals;
+    int32_t hpa_wide_entrance, hpa_portal_stride;
+    pl_mma_representative mma_representative;
+    pl_mma_crossing mma_crossing;
+} pl_hierarchy_options;
+typedef enum { PL_GROUND, PL_AIR } pl_layer;
+typedef struct { pl_event_type type; int32_t cell, parent; uint32_t cost; } pl_event;
+typedef struct { uint64_t expanded, scanned, jumps, abstract_expanded, refined; } pl_stats;
+typedef void (*pl_event_fn)(pl_event event, void* user);
+typedef struct { pl_algorithm algorithm; uint64_t max_expanded; pl_event_fn event; void* user; } pl_options;
+
+/* Failed create/search calls return NULL. Mutations return 1 on success and 0 on error. */
+const char* pl_last_error(void);
+pl_grid* pl_grid_create(int32_t width, int32_t height, int32_t depth);
+pl_grid* pl_grid_with_clearance(const pl_grid* grid, int32_t radius);
+pl_grid* pl_grid_with_footprint(const pl_grid* grid, int32_t side);
+void pl_grid_destroy(pl_grid* grid);
+int32_t pl_grid_id(const pl_grid* grid, pl_point point);
+int pl_grid_set_blocked(pl_grid* grid, pl_point point, int blocked);
+pl_result* pl_grid_search(const pl_grid* grid, pl_point start, pl_point goal, const pl_options* options);
+void pl_result_destroy(pl_result* result);
+pl_search_status pl_result_status(const pl_result* result);
+uint32_t pl_result_cost(const pl_result* result);
+pl_stats pl_result_stats(const pl_result* result);
+size_t pl_result_path_size(const pl_result* result);
+int pl_result_path_at(const pl_result* result, size_t index, pl_point* point);
+/* UINT32_MAX and -1 indicate unavailable or unreachable entries. */
+uint32_t pl_result_distance(const pl_result* result, int32_t cell);
+int32_t pl_result_next(const pl_result* result, int32_t cell);
+
+/* The index owns a snapshot of the grid as it was when created. */
+pl_hierarchy* pl_hierarchy_create(const pl_grid* grid, pl_abstraction method, int32_t sector_size);
+pl_hierarchy_options pl_hierarchy_default_options(void);
+pl_hierarchy* pl_hierarchy_create_with_options(const pl_grid* grid, pl_abstraction method,
+                                              const pl_hierarchy_options* options);
+void pl_hierarchy_destroy(pl_hierarchy* hierarchy);
+size_t pl_hierarchy_node_count(const pl_hierarchy* hierarchy);
+size_t pl_hierarchy_edge_count(const pl_hierarchy* hierarchy);
+pl_result* pl_hierarchy_search(const pl_hierarchy* hierarchy, pl_point start, pl_point goal,
+                               uint64_t max_abstract_expansions, pl_event_fn event, void* user);
+
+typedef struct { uint8_t height, ramp, ground_blocked, air_blocked; } pl_tile;
+typedef struct { int32_t id; pl_point position; pl_layer layer; int32_t radius; int32_t footprint_side; } pl_unit;
+typedef struct { pl_unit unit; int has_goal; pl_point goal; size_t path_size; } pl_unit_state;
+typedef enum { PL_RTS_ASTAR, PL_RTS_DIJKSTRA, PL_RTS_JPS, PL_RTS_FLOW, PL_RTS_HPA, PL_RTS_MMA } pl_rts_algorithm;
+typedef struct {
+    pl_rts_algorithm algorithm;
+    pl_hierarchy_options hierarchy;
+    uint64_t max_expanded;
+    int incremental_hierarchy;
+} pl_rts_options;
+
+pl_rts_map* pl_rts_create(int32_t width, int32_t height);
+void pl_rts_destroy(pl_rts_map* map);
+int pl_rts_set_tile(pl_rts_map* map, pl_point point, pl_tile value);
+int pl_rts_set_footprint(pl_rts_map* map, int32_t key, const pl_point* cells, size_t count, int ground, int air);
+int pl_rts_remove_footprint(pl_rts_map* map, int32_t key);
+pl_result* pl_rts_search(const pl_rts_map* map, pl_layer layer, int32_t radius,
+                         pl_point start, pl_point goal, const pl_options* options);
+pl_squad* pl_squad_create(pl_rts_map* map, const pl_unit* units, size_t count);
+pl_rts_options pl_rts_default_options(void);
+pl_result* pl_rts_route(const pl_rts_map* map, pl_layer layer, int32_t radius, pl_point start,
+                        pl_point goal, const pl_rts_options* options);
+pl_squad* pl_squad_create_with_options(pl_rts_map* map, const pl_unit* units, size_t count, const pl_rts_options* options);
+void pl_squad_destroy(pl_squad* squad);
+int pl_squad_command(pl_squad* squad, pl_point point);
+int pl_squad_command_selected(pl_squad* squad, pl_point point, const int32_t* unit_ids, size_t count);
+int pl_squad_set_unit_footprint(pl_squad* squad, int32_t unit_id, int32_t side);
+int pl_squad_step(pl_squad* squad);
+uint64_t pl_squad_tick(const pl_squad* squad);
+size_t pl_squad_size(const pl_squad* squad);
+int pl_squad_unit_at(const pl_squad* squad, size_t index, pl_unit_state* state);
+int pl_squad_path_at(const pl_squad* squad, size_t unit, size_t index, pl_point* point);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101619">
+  <title>PathLab · 寻路实验室</title>
+  <link rel="stylesheet" href="/app/style.css">
+  <script type="module" src="/app/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">↱</span><div><strong>PathLab</strong><span>寻路实验室</span></div></div>
+    <div class="modes" role="group" aria-label="演示模式">
+      <button data-mode="2d" aria-pressed="true">2D 网格</button>
+      <button data-mode="rts" aria-pressed="false">RTS 模拟</button>
+      <button id="lab-tab" aria-pressed="false">接入与测试</button>
+    </div>
+    <span class="engine"><i></i> C++ 确定性引擎</span>
+  </header>
+  <main id="map-view">
+    <header class="intro"><div><h1>寻路实验室</h1><p id="description">编辑地图，观察搜索如何在网格中展开。</p></div><span id="dimensions" class="mono"></span></header>
+    <div class="workspace">
+      <aside class="panel controls">
+        <section><h2>算法</h2><div id="algorithms" class="algorithms"></div></section>
+        <section><h2>地形编辑</h2><div id="brushes" class="brushes"></div><p id="brush-hint" class="hint"></p></section>
+        <section id="layer-tools" hidden><h2>活动图层</h2><select id="layers" aria-label="活动图层"></select></section>
+        <section id="rts-tools" hidden><h2>单位编组</h2><select id="unit-type" aria-label="单位编组"><option value="mixed">地面 + 飞行</option><option value="ground">地面编组</option><option value="heavy">重型地面</option><option value="air">飞行编组</option></select></section>
+        <section id="collision-tools"><h2>碰撞体积</h2>
+          <label id="footprint-unit-label" class="seed-field" hidden>应用到<select id="footprint-unit"></select></label>
+          <select id="collision-side" aria-label="碰撞体积"></select>
+          <label id="show-footprint-label" class="hint" hidden><input id="show-footprint" type="checkbox">显示单位占格</label>
+          <label id="show-motion-lines-label" class="hint" hidden><input id="show-motion-lines" type="checkbox" checked>显示移动方向线</label>
+        </section>
+        <section class="maps">
+          <h2>地图</h2>
+          <form id="map-size" class="map-size">
+            <div class="size-fields">
+              <label>宽（格）<select id="map-width"></select></label>
+              <label>高（格）<select id="map-height"></select></label>
+            </div>
+            <button type="submit">应用尺寸</button>
+          </form>
+          <form id="rts-size" class="map-size" hidden>
+            <div class="size-fields">
+              <label>宽（格）<select id="rts-width"></select></label>
+              <label>高（格）<select id="rts-height"></select></label>
+            </div>
+            <button type="submit">应用 RTS 地图尺寸</button>
+          </form>
+          <form id="random-map" class="map-size">
+            <label class="seed-field">随机种子 <input id="map-seed" type="number" min="0" max="4294967295" placeholder="留空随机"></label>
+            <div class="size-fields"><button type="submit">生成地形</button><button id="reroll-map" type="button">换种子</button></div>
+          </form>
+          <button id="preset">恢复示例 <span>↻</span></button><button id="clear">清空地形 <span>·</span></button>
+        </section>
+      </aside>
+      <section class="panel stage" aria-label="地图与回放">
+        <div class="stage-head">
+          <div><i></i><strong id="map-name">峡谷通道</strong></div>
+          <div class="map-view-tools">
+            <span id="coordinates" class="mono">—</span>
+            <div id="zoom-tools" class="zoom-tools" role="group" aria-label="地图视图">
+              <button id="zoom-out" aria-label="缩小">−</button><button id="zoom-in" aria-label="放大">+</button>
+              <button id="fit-map">起始视图</button><button id="pan-map" aria-pressed="false">平移</button>
+            </div>
+          </div>
+        </div>
+        <details id="hierarchy-settings" class="hierarchy-settings" hidden open>
+          <summary>分层参数 <span id="settings-summary"></span></summary>
+          <div class="parameter-fields">
+            <label title="每个正方形分区的边长，必须为偶数">正方形分区边长（格）<input id="sector-size" type="number" min="4" max="64" step="2" value="8" required></label>
+            <label class="grid-only-setting" title="达到预算会停止本次查询；0 表示不限">抽象扩展预算<input id="search-budget" type="number" min="0" max="67108864" value="0" required></label>
+            <label id="portal-settings">入口采样<select id="portal-policy"><option value="0">按入口宽度</option><option value="1">仅取中点</option><option value="2">按间隔取点</option></select></label>
+            <label id="threshold-settings">宽入口阈值（格）<input id="portal-wide" type="number" min="2" max="64" value="6" required></label>
+            <label id="stride-settings" hidden>入口间隔（格）<input id="portal-stride" type="number" min="2" max="64" value="8" required></label>
+            <label id="representative-settings" hidden>区域代表点<select id="region-representative"><option value="0">靠近分区中心</option><option value="1">靠近连通区质心</option></select></label>
+            <label id="crossing-settings" hidden>跨区口<select id="region-crossing"><option value="0">最靠近代表点</option><option value="1">取通行口的中位点</option></select></label>
+            <label class="grid-only-setting" title="仅限制界面记录的事件数；0 表示直接显示结果">回放事件上限<input id="trace-limit" type="number" min="0" max="100000" value="25000" required></label>
+            <label class="check-setting"><input id="show-sectors" type="checkbox" checked>显示分区边界</label>
+          </div>
+        </details>
+        <div class="map"><canvas id="map" tabindex="0" aria-label="地形编辑画布。可用方向键移动光标，回车应用画笔"></canvas><div id="selection-box" aria-hidden="true" hidden></div></div>
+        <div class="playback">
+          <div class="actions">
+            <button id="run" class="primary"><span aria-hidden="true">▶</span> 运行寻路</button>
+            <button id="next" title="单步前进">单步</button>
+            <button id="reset" title="返回回放起点">重播</button>
+            <label class="speed">速度 <select id="speed" aria-label="回放速度"><option value="30">慢速</option><option value="150" selected>正常</option><option value="600">快速</option><option value="2400">极快</option></select></label>
+          </div>
+          <div class="timeline"><input id="timeline" type="range" min="0" max="0" value="0" aria-label="回放进度"><output id="progress" class="mono">0 / 0</output></div>
+        </div>
+        <section id="unit-performance" class="sequencer" hidden aria-label="逐单位寻路耗时">
+          <div class="sequence-head"><h2>逐单位寻路耗时</h2><output id="sequence-tick" class="mono">帧 0</output></div>
+          <div class="sequence-grid">
+            <div class="sequence-labels"><div class="sequence-label sequence-columns"><span>单位</span><span>调用 · 总耗时</span></div><div id="unit-calls"></div></div>
+            <div id="sequence-track" class="sequence-track" title="拖动以定位回放">
+              <canvas id="sequence-canvas" aria-hidden="true"></canvas>
+              <div id="sequence-cursor" aria-hidden="true"></div>
+            </div>
+          </div>
+          <div id="sequence-detail" class="sequence-detail hint"></div>
+        </section>
+      </section>
+      <aside class="panel readout">
+        <section id="minimap-section"><h2>小地图</h2><canvas id="minimap" width="240" height="160" aria-label="小地图，点击定位主视口"></canvas></section>
+        <section><h2>搜索结果</h2><div id="status" class="status" role="status">等待运行</div><p id="result-note" class="hint" hidden></p><dl id="stats"></dl></section>
+        <section><h2>图例</h2><ul id="legend"></ul></section>
+      </aside>
+    </div>
+  </main>
+  <main id="lab-view" hidden>
+    <header class="intro">
+      <div><h1>接入与测试</h1><p>运行 C / C++ 接入示例、回归测试和大地图基准。</p></div>
+      <button id="exit-app" hidden>退出 PathLab</button>
+    </header>
+    <div class="lab-layout">
+      <aside class="panel controls">
+        <section>
+          <h2>接入示例</h2>
+          <div class="lab-choices">
+            <button data-task="c-example" aria-pressed="false"><strong>C 接口</strong><small>创建网格、调用 JPS、读取路径</small></button>
+            <button data-task="cpp-example" aria-pressed="false"><strong>C++ 接入</strong><small>A*、HPA* 和 RTS 按帧模拟</small></button>
+          </div>
+        </section>
+        <section>
+          <h2>测试与基准</h2>
+          <div class="lab-choices">
+            <button data-task="tests" aria-pressed="false"><strong>运行回归测试</strong><small>C ABI、路径正确性、确定性</small></button>
+            <button data-task="full" aria-pressed="false"><strong>运行 4096 × 4096 基准</strong><small>含全图流场与分层寻路</small></button>
+          </div>
+        </section>
+      </aside>
+      <section class="panel lab-results" aria-labelledby="lab-output-title">
+        <div class="stage-head"><strong id="lab-output-title">运行结果</strong><span id="lab-status" class="mono" role="status">等待选择</span></div>
+        <pre id="lab-output" tabindex="0">选择左侧的示例或测试。</pre>
+        <details id="lab-source" hidden>
+          <summary>接入示例源码</summary>
+          <pre id="lab-code" tabindex="0"></pre>
+        </details>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

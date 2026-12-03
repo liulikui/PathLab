@@ -1,0 +1,36 @@
+/build/
+/out/
+/cmake-build-*/
+/.vs/
+/node_modules/
+
+# CMake output from an in-source build
+/CMakeCache.txt
+/CMakeFiles/
+/CTestTestfile.cmake
+/DartConfiguration.tcl
+/Testing/
+/Makefile
+/build.ninja
+/.ninja_*
+cmake_install.cmake
+install_manifest.txt
+/examples/pathlab_ui.h
+/PathLabConfigVersion.cmake
+
+# Native build output and local benchmark reports
+*.a
+*.dll
+*.dylib
+*.exe
+*.exp
+*.ilk
+*.lib
+*.o
+*.obj
+*.pdb
+*.so
+*.sln
+*.vcxproj
+*.vcxproj.*
+/pathlab-benchmark.txt

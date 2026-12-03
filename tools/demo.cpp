@@ -1,0 +1,374 @@
+#include "demo.h"
+#include "pathlab/pathlab.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+using namespace pathlab;
+
+namespace {
+
+class Demo {
+public:
+    Demo(std::istream& input, std::ostream& output) : input_(input), output_(output) {}
+    void run();
+
+private:
+    struct Edit { int tick, key; bool active; };
+    std::istream& input_;
+    std::ostream& output_;
+    int read(int min, int max);
+    Point read_point(const Grid& grid);
+    void json_point(Point point);
+    template<class Range, class Write> void json_array(const Range& values, Write write);
+    void grid_demo(int width, int height);
+    void grid_2d_demo(int width, int height, bool binary, bool clearance);
+    void grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
+                     int budget, std::size_t trace_limit);
+    static void edit_building(RtsMap& map, const Edit& edit);
+    void json_frame(const Squad& squad);
+    void rts_demo(int width, int height, bool interactive, bool large = false, bool extended = false);
+};
+
+int Demo::read(int min, int max) {
+    int value = 0;
+    if (!(input_ >> value) || value < min || value > max) throw std::invalid_argument("Invalid demo input");
+    return value;
+}
+
+Point Demo::read_point(const Grid& grid) {
+    return {read(0, grid.width() - 1), read(0, grid.height() - 1), read(0, grid.depth() - 1)};
+}
+
+void Demo::json_point(Point point) {
+    output_ << "{\"x\":" << point.x << ",\"y\":" << point.y << ",\"z\":" << point.z << '}';
+}
+
+template<class Range, class Write>
+void Demo::json_array(const Range& values, Write write) {
+    output_ << '[';
+    auto separator = "";
+    for (const auto& value : values) {
+        output_ << separator;
+        write(value);
+        separator = ",";
+    }
+    output_ << ']';
+}
+
+void Demo::grid_demo(int width, int height) {
+    const int depth = read(1, 16);
+    Grid grid(width, height, depth);
+    const auto algorithm = read(0, 5);
+    const auto start = read_point(grid), goal = read_point(grid);
+    const int count = read(0, grid.size());
+    for (int i = 0; i < count; ++i) grid.set_blocked(grid.point(read(0, grid.size() - 1)));
+    grid_search(grid, algorithm, start, goal, HierarchyOptions{8}, 0, 25000);
+}
+
+void Demo::grid_2d_demo(int width, int height, bool binary, bool clearance) {
+    if ((width & (width - 1)) || (height & (height - 1))) {
+        throw std::invalid_argument("2D dimensions must be powers of two");
+    }
+    Grid grid(width, height);
+    const int algorithm = read(0, 5);
+    const auto start = read_point(grid), goal = read_point(grid);
+    const HierarchyOptions settings{read(4, 64), static_cast<HpaPortals>(read(0, 2)),
+        read(2, 64), read(2, 64), static_cast<MmaRepresentative>(read(0, 1)), static_cast<MmaCrossing>(read(0, 1))};
+    const int budget = read(0, 67108864);
+    const int trace = read(0, 100000);
+    const int side = clearance ? read(1, 7) : 1;
+    // Four consecutive cells are encoded in each hex digit, with cell zero in its low bit.
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        throw std::invalid_argument("Invalid obstacle bitmap");
+    };
+    if (input_.get() != ' ') throw std::invalid_argument("Missing obstacle bitmap");
+    std::array<char, 4096> chunk;
+    const int cells_per_byte = binary ? 8 : 4;
+    const int digits = (grid.size() + cells_per_byte - 1) / cells_per_byte;
+    for (int first = 0; first < digits; first += static_cast<int>(chunk.size())) {
+        const auto count = std::min(digits - first, static_cast<int>(chunk.size()));
+        if (!input_.read(chunk.data(), count)) throw std::invalid_argument("Incomplete obstacle bitmap");
+        for (int i = 0; i < count; ++i) {
+            const int value = binary ? static_cast<unsigned char>(chunk[i]) : nibble(chunk[i]);
+            if (!value) continue;
+            const auto offset = (first + i) * cells_per_byte;
+            for (int bit = 0; bit < cells_per_byte && offset + bit < grid.size(); ++bit) {
+                if (value & (1 << bit)) grid.set_blocked(grid.point(offset + bit));
+            }
+        }
+    }
+    if (side > 1) grid_search(grid.with_footprint(side), algorithm, start, goal, settings, budget, trace);
+    else grid_search(grid, algorithm, start, goal, settings, budget, trace);
+}
+
+void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
+                       int budget, std::size_t trace_limit) {
+    using Clock = std::chrono::steady_clock;
+    auto elapsed = [](Clock::time_point from) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+    };
+    std::vector<Event> events;
+    bool trace_truncated = false;
+    const bool scan_trace = algorithm == 2 && trace_limit && grid.size() <= 1024 * 1024;
+    std::function<void(const Event&)> trace;
+    if (trace_limit) trace = [&](const Event& event) {
+        if (events.size() < trace_limit) events.push_back(event);
+        else trace_truncated = true;
+    };
+    std::optional<Hierarchy> index;
+    double build_ms = 0;
+    if (algorithm >= 4) {
+        const auto began = Clock::now();
+        index.emplace(grid, algorithm == 4 ? Abstraction::hpa : Abstraction::mma, settings);
+        build_ms = elapsed(began);
+    }
+    const auto query_begin = Clock::now();
+    const auto cap = static_cast<std::uint64_t>(budget);
+    const auto result = index ? index->find(start, goal, cap, trace) :
+        search(grid, start, goal, {static_cast<Algorithm>(algorithm), cap, trace, scan_trace});
+    const auto query_ms = elapsed(query_begin);
+    const bool field_visible = !result.next.empty() && grid.size() <= 65536;
+    // Path playback only needs endpoints of straight runs, while the result retains the real step count.
+    std::vector<Point> drawn_path;
+    auto same_direction = [](Point a, Point b, Point c) {
+        return b.x - a.x == c.x - b.x && b.y - a.y == c.y - b.y && b.z - a.z == c.z - b.z;
+    };
+    constexpr std::size_t max_vertices = 100000;
+    bool path_truncated = false;
+    for (std::size_t i = 0; i < result.path.size(); ++i) {
+        if (i && i + 1 < result.path.size() && same_direction(result.path[i - 1], result.path[i], result.path[i + 1])) continue;
+        if (drawn_path.size() == max_vertices) { path_truncated = true; break; }
+        drawn_path.push_back(result.path[i]);
+    }
+    output_ << "{\"events\":";
+    json_array(events, [this](Event event) {
+        constexpr const char* names[]{"discover", "expand", "scan", "jump", "abstract_discover", "abstract_expand", "refine"};
+        output_ << "{\"type\":\"" << names[static_cast<int>(event.type)] << "\",\"id\":" << event.cell << '}';
+    });
+    output_ << ",\"result\":{\"found\":" << (result.status == SearchStatus::found ? "true" : "false") << ",\"cost\":";
+    if (result.cost == infinite_cost) output_ << "null";
+    else output_ << result.cost;
+    output_ << ",\"budgetExhausted\":" << (result.status == SearchStatus::budget_exhausted ? "true" : "false")
+            << ",\"steps\":" << (result.path.empty() ? 0 : result.path.size() - 1)
+            << ",\"traceTruncated\":" << (trace_truncated ? "true" : "false")
+            << ",\"pathTruncated\":" << (path_truncated ? "true" : "false")
+            << ",\"scanTrace\":" << (scan_trace ? "true" : "false")
+            << ",\"fieldOmitted\":" << (!field_visible && !result.next.empty() ? "true" : "false")
+            << ",\"buildMs\":" << build_ms << ",\"queryMs\":" << query_ms
+            << ",\"nodes\":" << (index ? index->node_count() : 0)
+            << ",\"edges\":" << (index ? index->edge_count() : 0)
+            << ",\"stats\":{\"expanded\":" << result.stats.expanded << ",\"scanned\":" << result.stats.scanned
+            << ",\"jumps\":" << result.stats.jumps << ",\"abstract\":" << result.stats.abstract_expanded
+            << ",\"refined\":" << result.stats.refined << "},\"path\":";
+    json_array(drawn_path, [this](Point p) { json_point(p); });
+    output_ << ",\"field\":";
+    if (!field_visible) output_ << "null";
+    else {
+        output_ << "{\"next\":";
+        json_array(result.next, [this](Cell cell) { output_ << cell; });
+        output_ << '}';
+    }
+    output_ << "}}";
+}
+
+
+void Demo::edit_building(RtsMap& map, const Edit& edit) {
+    if (!edit.active) {
+        map.remove_footprint(edit.key);
+        return;
+    }
+    const auto p = map.grid().point(edit.key);
+    map.set_footprint(edit.key, {p, {p.x + 1, p.y}, {p.x, p.y + 1}, {p.x + 1, p.y + 1}});
+}
+
+void Demo::json_frame(const Squad& squad) {
+    output_ << "{\"tick\":" << squad.tick() << ",\"units\":";
+    json_array(squad.units(), [this](const UnitState& state) {
+        const auto& unit = state.unit;
+        output_ << "{\"id\":" << unit.id << ",\"layer\":\"" << (unit.layer == Layer::air ? "air" : "ground")
+                  << "\",\"radius\":" << unit.radius << ",\"side\":"
+                  << (unit.footprint_side ? unit.footprint_side : unit.radius * 2 + 1) << ",\"position\":";
+        json_point(unit.position);
+        output_ << ",\"goal\":";
+        if (state.goal) json_point(*state.goal);
+        else output_ << "null";
+        output_ << ",\"path\":";
+        output_ << '[';
+        for (std::size_t i = 0; i < std::min<std::size_t>(8, state.path.size()); ++i) {
+            if (i) output_ << ',';
+            json_point(state.path[i]);
+        }
+        output_ << ']';
+        output_ << '}';
+    });
+    output_ << '}';
+}
+
+void Demo::rts_demo(int width, int height, bool interactive, bool large, bool extended) {
+    if (interactive && ((width & (width - 1)) || (height & (height - 1)))) {
+        throw std::invalid_argument("RTS dimensions must be powers of two");
+    }
+    RtsMap map(width, height);
+    const auto& grid = map.grid();
+    const auto goal = read_point(grid);
+    if (large) {
+        if (input_.get() != ' ') throw std::invalid_argument("Missing RTS tile data");
+        std::array<char, 4096> bytes;
+        for (Cell start = 0; start < grid.size(); start += static_cast<Cell>(bytes.size())) {
+            const auto count = std::min(grid.size() - start, static_cast<Cell>(bytes.size()));
+            if (!input_.read(bytes.data(), count)) throw std::invalid_argument("Incomplete RTS tile data");
+            for (int i = 0; i < count; ++i) {
+                const auto bits = static_cast<unsigned char>(bytes[i]);
+                if (bits) map.set_tile(grid.point(start + i), {static_cast<std::uint8_t>(bits & 1),
+                    bool(bits & 2), bool(bits & 4), bool(bits & 8)});
+            }
+        }
+    } else for (Cell id = 0; id < grid.size(); ++id) {
+        const int bits = read(0, 2047);
+        map.set_tile(grid.point(id), {static_cast<std::uint8_t>(bits & 255), bool(bits & 256),
+                                      bool(bits & 512), bool(bits & 1024)});
+    }
+    int count = read(0, grid.size());
+    for (int i = 0; i < count; ++i) edit_building(map, {0, read(0, grid.size() - 1), true});
+    count = read(1, 16);
+    std::vector<Unit> units;
+    for (int i = 0; i < count; ++i) {
+        const auto position = read_point(grid);
+        const auto layer = static_cast<Layer>(read(0, 1));
+        const auto size = large ? read(1, 7) : read(0, 8);
+        units.push_back({i + 1, position, layer, large ? 0 : size, large ? size : 0});
+    }
+    RtsOptions options;
+    options.incremental_hierarchy = extended;
+    options.shared_unit_occupancy = extended;
+    options.profile_timeline = extended;
+    int replay_limit = 100000;
+    if (interactive) {
+        options.algorithm = static_cast<RtsAlgorithm>(read(0, 5));
+        options.hierarchy = {read(4, 64), static_cast<HpaPortals>(read(0, 2)), read(2, 64), read(2, 64),
+                             static_cast<MmaRepresentative>(read(0, 1)), static_cast<MmaCrossing>(read(0, 1))};
+        if (large) {
+            options.max_expanded = read(0, 67108864);
+            replay_limit = read(0, 100000);
+        }
+    }
+    count = read(0, 4096);
+    std::vector<Edit> edits;
+    for (int i = 0; i < count; ++i) edits.push_back({read(0, large ? 50000 : 1500), read(0, grid.size() - 1), read(0, 1) != 0});
+    std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.tick < b.tick; });
+    struct Move { int tick; Point target; std::vector<std::int32_t> selected; };
+    std::vector<Move> moves;
+    if (interactive) {
+        count = read(0, 512);
+        for (int i = 0; i < count; ++i) {
+            Move move{read(0, large ? 50000 : 1500), read_point(grid), {}};
+            const auto mask = read(1, (1 << units.size()) - 1);
+            for (std::size_t unit = 0; unit < units.size(); ++unit) if (mask & (1 << unit)) move.selected.push_back(units[unit].id);
+            moves.push_back(std::move(move));
+        }
+        std::stable_sort(moves.begin(), moves.end(), [](const Move& a, const Move& b) { return a.tick < b.tick; });
+    }
+    struct Change { int index, tick, kind, id, value; };
+    std::vector<Change> changes;
+    if (extended) {
+        count = read(0, 20000);
+        for (int i = 0; i < count; ++i) {
+            const auto tick = read(0, 50000), kind = read(0, 1);
+            const auto id = kind ? read(1, static_cast<int>(units.size())) : read(0, grid.size() - 1);
+            const auto value = kind ? read(1, 7) : read(0, 15);
+            changes.push_back({i, tick, kind, id, value});
+        }
+        std::stable_sort(changes.begin(), changes.end(), [](const Change& a, const Change& b) { return a.tick < b.tick; });
+    }
+    Squad squad(map, std::move(units), options);
+    if (!interactive) squad.command(goal);
+    output_ << "{\"frames\":[";
+    json_frame(squad);
+    auto edit = edits.begin();
+    auto move = moves.begin();
+    auto change = changes.begin();
+    std::vector<int> rejected;
+    int idle = 0;
+    const int last = std::max({edits.empty() ? 0 : edits.back().tick, moves.empty() ? 0 : moves.back().tick,
+                              changes.empty() ? 0 : changes.back().tick});
+    const int allowance = large ? std::max(250, 3 * std::max(width, height)) : 250;
+    for (int tick = 0; tick < last + allowance && (!interactive || !moves.empty() || !edits.empty() || !changes.empty()); ++tick) {
+        while (edit != edits.end() && edit->tick == tick) edit_building(map, *edit++);
+        while (change != changes.end() && change->tick == tick) {
+            const auto [index, at, kind, id, bits] = *change++;
+            if (kind) {
+                if (!squad.set_unit_footprint(id, bits)) rejected.push_back(index);
+            } else {
+                bool blocked = false;
+                for (const auto& state : squad.units()) {
+                    if (!(bits & (state.unit.layer == Layer::air ? 8 : 4))) continue;
+                    const auto side = state.unit.footprint_side ? state.unit.footprint_side : 2 * state.unit.radius + 1;
+                    const auto cells = map.footprint_cells_side(state.unit.position, side);
+                    if (std::find(cells.begin(), cells.end(), id) != cells.end()) { blocked = true; break; }
+                }
+                if (blocked) rejected.push_back(index);
+                else map.set_tile(grid.point(id), {static_cast<std::uint8_t>(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8)});
+            }
+        }
+        while (move != moves.end() && move->tick == tick) {
+            squad.command(move->target, move->selected);
+            idle = 0;
+            ++move;
+        }
+        std::vector<Cell> before;
+        for (const auto& state : squad.units()) before.push_back(grid.id(state.unit.position));
+        squad.step();
+        bool moved = false, reached = true;
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            const auto& state = squad.units()[i];
+            const auto cell = grid.id(state.unit.position);
+            moved |= cell != before[i];
+            reached &= !state.target || (state.goal && grid.id(*state.goal) == cell);
+        }
+        idle = moved ? 0 : idle + 1;
+        const bool done = (edit == edits.end() && move == moves.end() && change == changes.end() && (reached || idle >= 8)) ||
+                          tick + 1 == last + allowance;
+        if (tick < replay_limit || done) {
+            output_ << ',';
+            json_frame(squad);
+        }
+        if (done) break;
+    }
+    output_ << "],\"rejectedChanges\":";
+    json_array(rejected, [this](int id) { output_ << id; });
+    output_ << ",\"performance\":";
+    json_array(squad.units(), [this](const UnitState& state) {
+        output_ << "{\"id\":" << state.unit.id << ",\"calls\":";
+        json_array(state.performance, [this](const auto& entry) {
+            output_ << "{\"api\":\"" << entry.first << "\",\"count\":" << entry.second.calls
+                    << ",\"ms\":" << entry.second.elapsed_ns / 1000000.0 << '}';
+        });
+        output_ << ",\"samples\":";
+        json_array(state.profile_timeline, [this](const auto& sample) {
+            output_ << '[' << sample.tick << ',' << sample.total.elapsed_ns / 1000000.0 << ',' << sample.total.calls << ']';
+        });
+        output_ << '}';
+    });
+    output_ << '}';
+}
+
+void Demo::run() {
+    const auto mode = read(0, 7);
+    const int limit = mode == 1 || mode == 4 || mode == 0 ? 64 : 4096;
+    const auto width = read(1, limit), height = read(1, limit);
+    if (mode == 0) grid_demo(width, height);
+    else if (mode == 1 || mode == 4 || mode >= 6) rts_demo(width, height, mode != 1, mode >= 6, mode == 7);
+    else grid_2d_demo(width, height, mode >= 3, mode == 5);
+}
+
+} // namespace
+
+void pathlab_demo(std::istream& input, std::ostream& output) {
+    Demo(input, output).run();
+}
