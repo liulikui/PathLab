@@ -90,9 +90,15 @@ canvas[data-dragging="true"] { cursor: grabbing; }
   background: #58e6c02b; box-shadow: 0 0 8px #58e6c033;
 }
 #show-footprint-label, #show-motion-lines-label { display: block; }
+#placement-settings { margin-top: 10px; }
+.roster-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.roster-actions button { min-height: 30px; padding: 0 7px; font-size: 12px; }
+.roster-actions button[aria-pressed="true"] { border-color: #4ba38d; background: #203a39; color: #83f1d1; }
 .sequencer { padding: 12px 14px; border-top: 1px solid var(--line); }
 .sequence-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .sequence-head output { color: var(--accent); font-size: 12px; }
+.sequence-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.sequence-tools button { min-height: 26px; padding: 0 6px; font-size: 11px; }
 .sequence-grid { display: grid; grid-template-columns: minmax(136px, 208px) minmax(0, 1fr); border: 1px solid var(--line); }
 .sequence-labels { border-right: 1px solid var(--line); background: #151e24; }
 .sequence-label { display: flex; width: 100%; height: 30px; align-items: center; justify-content: space-between; gap: 4px; padding: 0 8px; font-size: 11px; }
@@ -102,9 +108,10 @@ canvas[data-dragging="true"] { cursor: grabbing; }
 .sequence-unit :last-child { font-family: var(--mono); }
 .sequence-track { position: relative; cursor: crosshair; min-width: 0; overflow: clip; touch-action: none; }
 .sequence-track canvas { position: static; display: block; width: 100%; height: 60px; }
-#sequence-cursor { position: absolute; top: 19px; bottom: 0; width: 1px; background: #f5d17d; pointer-events: none; }
+#sequence-cursor { position: absolute; top: 19px; bottom: 0; left: 0; width: 1px; background: #f5d17d; pointer-events: none; }
 #sequence-cursor::before { content: ''; position: absolute; top: 0; left: -4px; border: 4px solid transparent; border-top-color: #f5d17d; }
 .sequence-detail { display: flex; flex-wrap: wrap; gap: 6px 16px; min-height: 18px; }
+.sequence-detail strong { flex-basis: 100%; font-weight: 600; color: #e3eef0; }
 .playback { padding: 12px 14px; }
 .actions { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
 .actions button { padding: 0 10px; font-size: 12px; }

@@ -1,13 +1,20 @@
+import { coveredCells, footprintBounds } from './occupancy.js';
+
 export const colors = {
   floor: '#15242c', wall: '#293b47', grid: '#223640', border: '#4a6572',
   discover: '#254653', expand: '#226565', scan: '#244c5b', jump: '#da9ce7',
   start: '#61efbf', goal: '#ff837e', path: '#f5d17d', air: '#9ab4ff',
   ramp: '#477f68', cliff: '#385a55', building: '#95643d',
+  noFly: '#68456f', blockedBoth: '#714751',
   abstract: '#b894ea', refine: '#827049',
 };
 
 export function makeRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
+  const screen = canvas.getContext('2d');
+  const backdrop = document.createElement('canvas');
+  const backdropContext = backdrop.getContext('2d');
+  let ctx = screen;
+  let backdropState;
   let project;
   let unproject;
   let cell;
@@ -17,7 +24,7 @@ export function makeRenderer(canvas) {
   let drawnPath, worldPath;
   const rgb = color => [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16));
   const palette = [colors.floor, colors.discover, colors.scan, colors.expand, colors.discover,
-    colors.discover, colors.refine, colors.wall, colors.cliff, colors.ramp, '#36477a'].map(rgb);
+    colors.discover, colors.refine, colors.wall, colors.cliff, colors.ramp, colors.noFly, colors.blockedBoth].map(rgb);
 
   function raster(grid, tx, ty, marks, markRevisions, rts) {
     const id = grid.paintTile(tx, ty);
@@ -37,7 +44,7 @@ export function makeRenderer(canvas) {
         let index = (ty + y) * grid.width + tx;
         for (let x = 0; x < tile.width; x++, index++) {
           const flags = rts?.flags[index] ?? 0;
-          const [r, g, b] = palette[!grid.open(index) ? 7 :
+          const [r, g, b] = palette[(flags & 12) === 12 ? 11 : !grid.open(index) ? 7 :
             marks[index] || (flags & 8 ? 10 : flags & 2 ? 9 : flags & 1 ? 8 : 0)];
           image.data[offset++] = r;
           image.data[offset++] = g;
@@ -54,7 +61,7 @@ export function makeRenderer(canvas) {
     return entry.tile;
   }
 
-  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, view }) {
+  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, view, placement }) {
     const { width, height } = canvas.getBoundingClientRect();
     if (!width || !height) return;
     const ratio = Math.min(2, window.devicePixelRatio || 1);
@@ -139,7 +146,7 @@ export function makeRenderer(canvas) {
         for (let col = minX; col < maxX; col++) yield col + grid.width * row + z * stride;
       }
     }
-    if (view) {
+    function drawGrid() {
       if (currentGrid !== grid) {
         rasterTiles.clear();
         currentGrid = grid;
@@ -166,6 +173,7 @@ export function makeRenderer(canvas) {
         ctx.stroke();
       }
     }
+    if (view && !rts) drawGrid();
     // Ghost floors establish depth while the active floor stays readable and editable.
     const layers = [...Array(grid.depth).keys()].filter(z => z !== layer).concat(layer);
     for (const z of view ? [] : layers) {
@@ -191,25 +199,51 @@ export function makeRenderer(canvas) {
       }
     }
     ctx.globalAlpha = 1;
-    if (sectorSize && sectorSize * cell >= 5) {
-      ctx.beginPath();
-      for (let x = Math.max(sectorSize, Math.ceil(minX / sectorSize) * sectorSize); x <= maxX && x < grid.width; x += sectorSize) {
-        ctx.moveTo(...project({ x, y: 0 }));
-        ctx.lineTo(...project({ x, y: grid.height }));
+    function drawDetails() {
+      if (sectorSize && sectorSize * cell >= 5) {
+        ctx.beginPath();
+        for (let x = Math.max(sectorSize, Math.ceil(minX / sectorSize) * sectorSize); x <= maxX && x < grid.width; x += sectorSize) {
+          ctx.moveTo(...project({ x, y: 0 }));
+          ctx.lineTo(...project({ x, y: grid.height }));
+        }
+        for (let y = Math.max(sectorSize, Math.ceil(minY / sectorSize) * sectorSize); y <= maxY && y < grid.height; y += sectorSize) {
+          ctx.moveTo(...project({ x: 0, y }));
+          ctx.lineTo(...project({ x: grid.width, y }));
+        }
+        ctx.strokeStyle = '#91b0bb99';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([5, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
       }
-      for (let y = Math.max(sectorSize, Math.ceil(minY / sectorSize) * sectorSize); y <= maxY && y < grid.height; y += sectorSize) {
-        ctx.moveTo(...project({ x: 0, y }));
-        ctx.lineTo(...project({ x: grid.width, y }));
+      for (const id of buildings) {
+        const { x, y } = grid.point(id);
+        if (view && (x + 1 < minX || x >= maxX || y + 1 < minY || y >= maxY)) continue;
+        for (const dy of [0, 1]) for (const dx of [0, 1]) tile({ x: x + dx, y: y + dy, z: 0 }, colors.building, '#c69560');
       }
-      ctx.strokeStyle = '#91b0bb99';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([5, 4]);
-      ctx.stroke();
-      ctx.setLineDash([]);
     }
-    for (const id of buildings) {
-      const { x, y } = grid.point(id);
-      for (const dy of [0, 1]) for (const dx of [0, 1]) tile({ x: x + dx, y: y + dy, z: 0 }, colors.building, '#c69560');
+    if (view && rts) {
+      const state = [grid, grid.revision, rts, rts.revision, buildings,
+        width, height, ratio, originX, originY, cell, sectorSize];
+      if (!backdropState || state.some((value, index) => value !== backdropState[index])) {
+        if (backdrop.width !== canvas.width) backdrop.width = canvas.width;
+        if (backdrop.height !== canvas.height) backdrop.height = canvas.height;
+        ctx = backdropContext;
+        try {
+          ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+          ctx.clearRect(0, 0, width, height);
+          drawGrid();
+          drawDetails();
+        } finally {
+          ctx = screen;
+        }
+        backdropState = state;
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(backdrop, 0, 0);
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    } else {
+      drawDetails();
     }
     function* decorationCells() {
       if (!marks.length) return;
@@ -255,6 +289,35 @@ export function makeRenderer(canvas) {
     } else {
       route(path, colors.path);
     }
+    function drawOccupancy(position, side, outline, emphasized) {
+      const bounds = footprintBounds(position, side);
+      const cells = coveredCells(bounds);
+      const [left, top] = project({ x: cells.left, y: cells.top });
+      const w = cells.width * cell, h = cells.height * cell;
+      ctx.fillStyle = outline + '30';
+      ctx.fillRect(left, top, w, h);
+      ctx.strokeStyle = outline + '80';
+      ctx.lineWidth = 1;
+      if (cell >= 4) {
+        ctx.beginPath();
+        for (let i = 1; i < cells.width; i++) {
+          const x = left + i * cell;
+          ctx.moveTo(x, top);
+          ctx.lineTo(x, top + h);
+        }
+        for (let i = 1; i < cells.height; i++) {
+          const y = top + i * cell;
+          ctx.moveTo(left, y);
+          ctx.lineTo(left + w, y);
+        }
+        ctx.stroke();
+      }
+      const [x, y] = project(bounds);
+      ctx.strokeStyle = emphasized ? outline : outline + '80';
+      ctx.lineWidth = emphasized ? 2 : 1;
+      ctx.strokeRect(x, y, side * cell, side * cell);
+    }
+
     if (squad) {
       dot(goal, colors.goal, cell * .34);
       dot(goal, '#192b32', cell * .11);
@@ -266,34 +329,15 @@ export function makeRenderer(canvas) {
           route([position, ...unit.path], color + '75', .09);
           if (unit.goal) dot(unit.goal, color + '65', cell * .29);
         }
-        const low = Math.floor((unit.side - 1) / 2), offset = unit.side % 2 ? 0 : .5;
+        const offset = unit.side % 2 ? 0 : .5;
         if (isSelected || showFootprint) {
-          const [left, top] = project({ x: unit.position.x - low, y: unit.position.y - low });
-          const size = unit.side * cell;
-          const outline = isSelected ? colors.path : color;
-          ctx.fillStyle = outline + '30';
-          ctx.fillRect(left, top, size, size);
-          ctx.strokeStyle = outline + '80';
-          ctx.lineWidth = 1;
-          if (cell >= 4 && unit.side > 1) {
-            ctx.beginPath();
-            for (let i = 1; i < unit.side; i++) {
-              const delta = i * cell;
-              ctx.moveTo(left + delta, top);
-              ctx.lineTo(left + delta, top + size);
-              ctx.moveTo(left, top + delta);
-              ctx.lineTo(left + size, top + delta);
-            }
-            ctx.stroke();
-          }
-          ctx.strokeStyle = isSelected ? outline : outline + '80';
-          ctx.lineWidth = isSelected ? 2 : 1;
-          ctx.strokeRect(left, top, size, size);
+          drawOccupancy(position, unit.side, isSelected ? colors.path : color, isSelected);
         }
         dot({ x: position.x + offset, y: position.y + offset }, color, cell * (.28 + (unit.side - 1) * .06), 0);
       }
     }
-    if (hover && grid.id(hover) >= 0) tile(hover, '#ffffff19', '#c5e3e9');
+    if (placement) drawOccupancy(placement.position, placement.side, placement.valid ? colors.start : colors.goal, true);
+    else if (hover && grid.id(hover) >= 0) tile(hover, '#ffffff19', '#c5e3e9');
     if (!squad) {
       dot(start, colors.start, cell * .33);
       dot(goal, colors.goal, cell * .34);

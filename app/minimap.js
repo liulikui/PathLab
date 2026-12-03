@@ -2,11 +2,15 @@ export function makeMinimap(canvas) {
   const ctx = canvas.getContext('2d');
   const thumbnail = document.createElement('canvas');
   const bitmap = thumbnail.getContext('2d');
-  let cachedGrid, revision, terrainRevision, buildingKey, box;
+  let cachedGrid, revision, terrainRevision, buildingKey, box, lastDraw;
 
   return {
     draw(grid, view, start, goal, squad, rts, buildings) {
       if (!view || !canvas.clientWidth) return;
+      const state = [grid, grid.revision, rts?.revision, buildings, start, goal, squad,
+        view.x, view.y, view.width, view.height, canvas.width, canvas.height];
+      if (lastDraw && state.every((value, index) => value === lastDraw[index])) return;
+      lastDraw = state;
       const nextBuildingKey = rts ? [...buildings].join(',') : '';
       const precise = grid.size <= 65536;
       if (cachedGrid !== grid || revision !== grid.revision || terrainRevision !== rts?.revision ||
@@ -19,12 +23,14 @@ export function makeMinimap(canvas) {
         thumbnail.height = precise ? grid.height : grid.blocksHigh;
         const image = bitmap.createImageData(thumbnail.width, thumbnail.height);
         const obstacle = [74, 98, 112, 255], floor = [24, 44, 52, 255];
-        const cliff = [45, 83, 79, 255], ramp = [71, 127, 104, 255], air = [86, 102, 156, 255];
+        const cliff = [45, 83, 79, 255], ramp = [71, 127, 104, 255], air = [104, 69, 111, 255];
+        const both = [113, 71, 81, 255];
         for (let i = 0; i < thumbnail.width * thumbnail.height; i++) {
           const tile = rts && rts.tile(precise ? grid.point(i) :
             { x: (i % grid.blocksWide) * 16, y: Math.floor(i / grid.blocksWide) * 16 });
           const solid = precise ? !grid.open(i) : grid.blockCounts[i] > 0;
-          image.data.set(solid ? obstacle : tile?.ramp ? ramp : tile?.air ? air : tile?.height ? cliff : floor, i * 4);
+          image.data.set(tile?.ground && tile.air ? both : solid ? obstacle :
+            tile?.air ? air : tile?.ramp ? ramp : tile?.height ? cliff : floor, i * 4);
         }
         bitmap.putImageData(image, 0, 0);
         if (rts) {

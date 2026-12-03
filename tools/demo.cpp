@@ -15,21 +15,31 @@ class Demo {
 public:
     Demo(std::istream& input, std::ostream& output) : input_(input), output_(output) {}
     void run();
-
-private:
     struct Edit { int tick, key; bool active; };
-    std::istream& input_;
-    std::ostream& output_;
+    struct RtsSetup {
+        std::unique_ptr<RtsMap> map;
+        Point goal;
+        std::vector<Unit> units;
+        RtsOptions options;
+        int replay_limit = 100000;
+    };
+    RtsSetup read_rts_setup(int width, int height, bool interactive, bool large, bool extended);
+    static bool change_rts_tile(RtsMap& map, const Squad& squad, Cell id, int bits);
     int read(int min, int max);
     Point read_point(const Grid& grid);
+    static void edit_building(RtsMap& map, const Edit& edit);
+    void json_frame(const Squad& squad);
+    void json_performance(const Squad& squad);
+
+private:
+    std::istream& input_;
+    std::ostream& output_;
     void json_point(Point point);
     template<class Range, class Write> void json_array(const Range& values, Write write);
     void grid_demo(int width, int height);
     void grid_2d_demo(int width, int height, bool binary, bool clearance);
     void grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
                      int budget, std::size_t trace_limit);
-    static void edit_building(RtsMap& map, const Edit& edit);
-    void json_frame(const Squad& squad);
     void rts_demo(int width, int height, bool interactive, bool large = false, bool extended = false);
 };
 
@@ -198,6 +208,9 @@ void Demo::json_frame(const Squad& squad) {
         output_ << ",\"goal\":";
         if (state.goal) json_point(*state.goal);
         else output_ << "null";
+        output_ << ",\"target\":";
+        if (state.target) json_point(*state.target);
+        else output_ << "null";
         output_ << ",\"path\":";
         output_ << '[';
         for (std::size_t i = 0; i < std::min<std::size_t>(8, state.path.size()); ++i) {
@@ -210,13 +223,15 @@ void Demo::json_frame(const Squad& squad) {
     output_ << '}';
 }
 
-void Demo::rts_demo(int width, int height, bool interactive, bool large, bool extended) {
+Demo::RtsSetup Demo::read_rts_setup(int width, int height, bool interactive, bool large, bool extended) {
     if (interactive && ((width & (width - 1)) || (height & (height - 1)))) {
         throw std::invalid_argument("RTS dimensions must be powers of two");
     }
-    RtsMap map(width, height);
+    RtsSetup setup;
+    setup.map = std::make_unique<RtsMap>(width, height);
+    auto& map = *setup.map;
     const auto& grid = map.grid();
-    const auto goal = read_point(grid);
+    setup.goal = read_point(grid);
     if (large) {
         if (input_.get() != ' ') throw std::invalid_argument("Missing RTS tile data");
         std::array<char, 4096> bytes;
@@ -237,28 +252,46 @@ void Demo::rts_demo(int width, int height, bool interactive, bool large, bool ex
     int count = read(0, grid.size());
     for (int i = 0; i < count; ++i) edit_building(map, {0, read(0, grid.size() - 1), true});
     count = read(1, 16);
-    std::vector<Unit> units;
     for (int i = 0; i < count; ++i) {
         const auto position = read_point(grid);
         const auto layer = static_cast<Layer>(read(0, 1));
         const auto size = large ? read(1, 7) : read(0, 8);
-        units.push_back({i + 1, position, layer, large ? 0 : size, large ? size : 0});
+        setup.units.push_back({i + 1, position, layer, large ? 0 : size, large ? size : 0});
     }
-    RtsOptions options;
+    auto& options = setup.options;
     options.incremental_hierarchy = extended;
     options.shared_unit_occupancy = extended;
     options.profile_timeline = extended;
-    int replay_limit = 100000;
     if (interactive) {
         options.algorithm = static_cast<RtsAlgorithm>(read(0, 5));
         options.hierarchy = {read(4, 64), static_cast<HpaPortals>(read(0, 2)), read(2, 64), read(2, 64),
                              static_cast<MmaRepresentative>(read(0, 1)), static_cast<MmaCrossing>(read(0, 1))};
         if (large) {
             options.max_expanded = read(0, 67108864);
-            replay_limit = read(0, 100000);
+            setup.replay_limit = read(0, 100000);
         }
     }
-    count = read(0, 4096);
+    return setup;
+}
+
+bool Demo::change_rts_tile(RtsMap& map, const Squad& squad, Cell id, int bits) {
+    for (const auto& state : squad.units()) {
+        if (!(bits & (state.unit.layer == Layer::air ? 8 : 4))) continue;
+        const auto side = state.unit.footprint_side ? state.unit.footprint_side : 2 * state.unit.radius + 1;
+        const auto cells = map.footprint_cells_side(state.unit.position, side);
+        if (std::find(cells.begin(), cells.end(), id) != cells.end()) return false;
+    }
+    map.set_tile(map.grid().point(id),
+                 {static_cast<std::uint8_t>(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8)});
+    return true;
+}
+
+void Demo::rts_demo(int width, int height, bool interactive, bool large, bool extended) {
+    auto setup = read_rts_setup(width, height, interactive, large, extended);
+    auto& [storage, goal, units, options, replay_limit] = setup;
+    auto& map = *storage;
+    const auto& grid = map.grid();
+    int count = read(0, 4096);
     std::vector<Edit> edits;
     for (int i = 0; i < count; ++i) edits.push_back({read(0, large ? 50000 : 1500), read(0, grid.size() - 1), read(0, 1) != 0});
     std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.tick < b.tick; });
@@ -304,17 +337,7 @@ void Demo::rts_demo(int width, int height, bool interactive, bool large, bool ex
             const auto [index, at, kind, id, bits] = *change++;
             if (kind) {
                 if (!squad.set_unit_footprint(id, bits)) rejected.push_back(index);
-            } else {
-                bool blocked = false;
-                for (const auto& state : squad.units()) {
-                    if (!(bits & (state.unit.layer == Layer::air ? 8 : 4))) continue;
-                    const auto side = state.unit.footprint_side ? state.unit.footprint_side : 2 * state.unit.radius + 1;
-                    const auto cells = map.footprint_cells_side(state.unit.position, side);
-                    if (std::find(cells.begin(), cells.end(), id) != cells.end()) { blocked = true; break; }
-                }
-                if (blocked) rejected.push_back(index);
-                else map.set_tile(grid.point(id), {static_cast<std::uint8_t>(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8)});
-            }
+            } else if (!change_rts_tile(map, squad, id, bits)) rejected.push_back(index);
         }
         while (move != moves.end() && move->tick == tick) {
             squad.command(move->target, move->selected);
@@ -343,19 +366,29 @@ void Demo::rts_demo(int width, int height, bool interactive, bool large, bool ex
     output_ << "],\"rejectedChanges\":";
     json_array(rejected, [this](int id) { output_ << id; });
     output_ << ",\"performance\":";
+    json_performance(squad);
+    output_ << '}';
+}
+
+void Demo::json_performance(const Squad& squad) {
     json_array(squad.units(), [this](const UnitState& state) {
         output_ << "{\"id\":" << state.unit.id << ",\"calls\":";
         json_array(state.performance, [this](const auto& entry) {
             output_ << "{\"api\":\"" << entry.first << "\",\"count\":" << entry.second.calls
                     << ",\"ms\":" << entry.second.elapsed_ns / 1000000.0 << '}';
         });
+        output_ << ",\"apis\":";
+        json_array(state.profile_apis, [this](const auto& api) { output_ << '"' << api << '"'; });
         output_ << ",\"samples\":";
         json_array(state.profile_timeline, [this](const auto& sample) {
-            output_ << '[' << sample.tick << ',' << sample.total.elapsed_ns / 1000000.0 << ',' << sample.total.calls << ']';
+            output_ << '[' << sample.tick << ',' << sample.total.elapsed_ns / 1000000.0 << ',' << sample.total.calls;
+            for (const auto& call : sample.calls) {
+                output_ << ',' << call.api << ',' << call.total.calls << ',' << call.total.elapsed_ns;
+            }
+            output_ << ']';
         });
         output_ << '}';
     });
-    output_ << '}';
 }
 
 void Demo::run() {
@@ -371,4 +404,93 @@ void Demo::run() {
 
 void pathlab_demo(std::istream& input, std::ostream& output) {
     Demo(input, output).run();
+}
+
+struct RtsSession::State {
+    explicit State(Demo::RtsSetup setup)
+        : map(std::move(setup.map)), squad(*map, std::move(setup.units), setup.options) {}
+    std::unique_ptr<RtsMap> map;
+    Squad squad;
+    unsigned idle = 0;
+
+    bool active() const {
+        if (idle >= 16) return false;
+        const auto& grid = map->grid();
+        return std::any_of(squad.units().begin(), squad.units().end(), [&](const auto& state) {
+            return state.target && (!state.goal || grid.id(state.unit.position) != grid.id(*state.goal));
+        });
+    }
+};
+
+RtsSession::RtsSession(std::istream& input, std::ostream& output) {
+    Demo io(input, output);
+    const auto width = io.read(1, 4096), height = io.read(1, 4096);
+    state_ = std::make_unique<State>(io.read_rts_setup(width, height, true, true, true));
+    output << "{\"frames\":[";
+    io.json_frame(state_->squad);
+    output << "],\"performance\":[],\"active\":false,\"rejected\":[]}";
+}
+
+RtsSession::~RtsSession() = default;
+
+void RtsSession::advance(std::istream& input, std::ostream& output) {
+    Demo io(input, output);
+    auto& [map, squad, idle] = *state_;
+    const auto& grid = map->grid();
+    const int steps = io.read(0, 4), count = io.read(0, 20000);
+    struct Action { int type, id, value; };
+    std::vector<Action> actions;
+    for (int i = 0; i < count; ++i) {
+        const auto type = io.read(0, 3);
+        const auto id = type == 0 ? grid.id(io.read_point(grid)) :
+            type == 3 ? io.read(1, static_cast<int>(squad.units().size())) : io.read(0, grid.size() - 1);
+        const auto value = type == 0 ? io.read(1, (1 << squad.units().size()) - 1) :
+            type == 1 ? io.read(0, 1) : type == 2 ? io.read(0, 15) : io.read(1, 7);
+        actions.push_back({type, id, value});
+    }
+    std::vector<std::size_t> rejected;
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        const auto [type, id, value] = actions[i];
+        if (type == 0) {
+            std::vector<std::int32_t> selected;
+            for (const auto& state : squad.units()) {
+                if (value & (1 << (state.unit.id - 1))) selected.push_back(state.unit.id);
+            }
+            squad.command(grid.point(id), selected);
+        } else if (type == 1) {
+            const auto p = grid.point(id);
+            if (value && (p.x + 1 >= grid.width() || p.y + 1 >= grid.height() ||
+                          std::any_of(squad.units().begin(), squad.units().end(), [&](const auto& state) {
+                if (state.unit.layer == Layer::air) return false;
+                const auto cells = map->footprint_cells_side(state.unit.position, state.unit.footprint_side);
+                return std::any_of(cells.begin(), cells.end(), [&](Cell cell) {
+                    const auto q = grid.point(cell);
+                    return q.x >= p.x && q.x <= p.x + 1 && q.y >= p.y && q.y <= p.y + 1;
+                });
+            }))) rejected.push_back(i);
+            else Demo::edit_building(*map, {0, id, value != 0});
+        } else if (type == 2 ? !Demo::change_rts_tile(*map, squad, id, value) : !squad.set_unit_footprint(id, value)) {
+            rejected.push_back(i);
+        }
+    }
+    if (actions.size() > rejected.size()) idle = 0;
+    output << "{\"frames\":[";
+    io.json_frame(squad);
+    for (int i = 0; i < steps && state_->active(); ++i) {
+        std::array<Cell, 16> before{};
+        for (const auto& state : squad.units()) before[state.unit.id - 1] = grid.id(state.unit.position);
+        squad.step();
+        const auto moved = std::any_of(squad.units().begin(), squad.units().end(), [&](const auto& state) {
+            return before[state.unit.id - 1] != grid.id(state.unit.position);
+        });
+        idle = moved ? 0 : idle + 1;
+        output << ',';
+        io.json_frame(squad);
+    }
+    output << "],\"active\":" << (state_->active() ? "true" : "false") << ",\"rejected\":[";
+    for (std::size_t i = 0; i < rejected.size(); ++i) output << (i ? "," : "") << rejected[i];
+    output << "],\"performance\":";
+    io.json_performance(squad);
+    output << '}';
+    squad.clear_profile_timeline();
 }

@@ -1,9 +1,10 @@
-import { searchNative, replayNative } from './native.js';
+import { searchNative, startNativeRts, stepNativeRts, closeNativeRts } from './native.js';
 import { makeTerrain, resizeTerrain, randomTerrain } from './terrain.js';
 import { TileMap } from './map-model.js';
 import { makeMinimap } from './minimap.js';
 import { colors, makeRenderer } from './render.js';
 import { makeSequencer } from './sequencer.js';
+import { buildingOccupies, canPlaceUnit, coveredCells, footprintBounds } from './occupancy.js';
 import './lab.js';
 
 const $ = id => document.getElementById(id);
@@ -14,15 +15,19 @@ const minimap = makeMinimap(miniCanvas);
 for (const id of ['map-width', 'map-height', 'rts-width', 'rts-height']) {
   for (let size = 1; size <= 4096; size *= 2) $(id).add(new Option(size, size));
 }
-for (let side = 1; side <= 7; side++) $('collision-side').add(new Option(side + ' × ' + side + ' 格', side));
+for (let side = 1; side <= 7; side++) {
+  for (const id of ['collision-side', 'placement-side']) $(id).add(new Option(side + ' × ' + side + ' 格', side));
+}
 const algorithms = [
   ['astar', 'A*', '启发式搜索'], ['dijkstra', 'Dijkstra', '最短路径'],
   ['jps', 'JPS', '跳点搜索'], ['flow', '流场', '目标反向传播'],
   ['hpa', 'HPA*', '入口抽象'], ['mma', 'MMA', '连通区抽象'],
 ];
 const baseBrushes = [['wall', '障碍'], ['erase', '擦除'], ['start', '设起点'], ['goal', '设终点']];
-const rtsBrushes = [['select', '选择单位'], ['wall', '地面阻挡'], ['erase', '擦除'], ['start', '编组起点'],
+const rtsBrushes = [['block-all', '实体墙'], ['wall', '地面阻挡'], ['erase', '擦除'], ['start', '编组起点'],
   ['cliff', '高地'], ['ramp', '坡道'], ['air', '禁飞'], ['building', '建筑开关']];
+const manualBrushes = rtsBrushes.filter(([id]) => id !== 'start');
+const maxUnits = 16;
 const modes = {
   '2d': ['编辑地图，观察搜索如何在网格中展开。', '峡谷通道'],
   '3d': ['在活动高度层编辑体素，观察跨层搜索与路径。', '分层空间'],
@@ -47,6 +52,8 @@ let run = null;
 let frame = 0;
 let timer = null;
 let rtsPlayback = null;
+let rtsHistory = false;
+const rtsHistoryLimit = 600;
 let hover = null;
 let lastPaint = null;
 let drag = null;
@@ -68,6 +75,7 @@ const sequencer = makeSequencer($, tick => {
   }
   if (low && tick - run.frames[low - 1].tick < run.frames[low].tick - tick) low--;
   frame = low;
+  rtsHistory = frame < lastFrame();
   update();
 });
 let markedUntil = 0;
@@ -124,6 +132,7 @@ function buttons(container, options, active, select) {
 
 function refreshControls() {
   const rts = mode === 'rts';
+  const manual = rts && $('unit-type').value === 'manual';
   const { grid, example } = terrain;
   document.querySelectorAll('[data-mode]').forEach(button =>
     button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
@@ -132,11 +141,16 @@ function refreshControls() {
   $('dimensions').textContent = [grid.width, grid.height, ...(grid.depth > 1 ? [grid.depth] : [])].join(' × ');
   $('layer-tools').hidden = grid.depth === 1;
   $('rts-tools').hidden = !rts;
+  $('placement-settings').hidden = !rts || (!manual && brush !== 'place');
+  $('select-unit').setAttribute('aria-pressed', String(brush === 'select'));
+  $('place-unit').setAttribute('aria-pressed', String(brush === 'place'));
+  $('remove-unit').setAttribute('aria-pressed', String(brush === 'remove-unit'));
   $('zoom-tools').hidden = mode === '3d';
   $('map-size').hidden = mode !== '2d';
   $('rts-size').hidden = !rts;
   $('random-map').hidden = mode === '3d';
   $('minimap-section').hidden = mode === '3d';
+  $('terrain-inspection').hidden = !rts;
   $('collision-side').value = collisionSide();
   refreshParameters();
   if (grid.depth > 1) {
@@ -149,19 +163,24 @@ function refreshControls() {
     invalidate();
     refreshControls();
   });
-  buttons($('brushes'), rts ? rtsBrushes : baseBrushes, brush, id => {
+  buttons($('brushes'), manual ? manualBrushes : rts ? rtsBrushes : baseBrushes, brush, id => {
     brush = id;
     refreshControls();
+    draw();
   });
-  $('brush-hint').textContent = brush === 'select' ? '左键单选或拖框，Shift 可追加，右键移动整组。' :
+  $('brush-hint').textContent = brush === 'select' ? '左键点选后可修改碰撞体积。拖框多选，右键移动。' :
+    brush === 'place' ? '左键放到绿色预览位置，最多 16 个。按 Esc 或点击「选择单位」退出摆放。' :
+    brush === 'remove-unit' ? '左键点击单位占地以移除。' :
     brush === 'building' ? '点击切换 2 × 2 建筑，可在编组行进时操作。' :
+    brush === 'block-all' ? '实体墙同时阻挡地面和飞行单位。' :
     brush === 'ramp' ? '将高地边缘涂为坡道，连接相差一级的地面。' :
     brush === 'start' || brush === 'goal' ? '点击一个格子放置标记。' :
     mode === '2d' ? '滚轮缩放，按住 Shift 拖动平移。点击小地图定位。' : '在画布上点击或拖动编辑。';
-  const entries = [['障碍', colors.wall], ['起点', colors.start], ['目标', colors.goal]];
-  if (rts) entries.push(['高地', colors.cliff], ['坡道', colors.ramp], ['建筑占地', colors.building],
-    ['禁飞 / 飞行单位', colors.air]);
-  else {
+  const entries = rts ? [['地面单位', colors.start], ['飞行单位', colors.air], ['集结命令点', colors.goal],
+    ['地面阻挡', colors.wall], ['建筑（地面阻挡）', colors.building], ['禁飞区', colors.noFly],
+    ['实体墙（地面和飞行）', colors.blockedBoth], ['高地', colors.cliff], ['坡道', colors.ramp]] :
+    [['障碍', colors.wall], ['起点', colors.start], ['目标', colors.goal]];
+  if (!rts) {
     if (hierarchical()) entries.push(['已扩展抽象节点', colors.abstract], ['已细化路径格', colors.refine]);
     else entries.push(['待探索', colors.discover], ['已扩展', colors.expand]);
     entries.push(['最终路径', colors.path]);
@@ -183,6 +202,15 @@ function pause() {
   rtsPlayback = null;
 }
 
+function setRosterBrush(next) {
+  brush = next;
+  panMode = false;
+  $('pan-map').setAttribute('aria-pressed', 'false');
+  canvas.dataset.pan = 'false';
+  refreshControls();
+  draw();
+}
+
 function resetMarks() {
   const replay = Boolean(run?.events?.length);
   marks = replay ? new Uint8Array(terrain.grid.size) : emptyMarks;
@@ -193,6 +221,7 @@ function resetMarks() {
 
 function invalidate() {
   pause();
+  closeNativeRts(run?.session);
   generation++;
   working = false;
   failure = '';
@@ -202,6 +231,7 @@ function invalidate() {
   tileEdits.clear();
   displayedTileChanges.clear();
   frame = 0;
+  rtsHistory = false;
   resetMarks();
   update();
 }
@@ -270,9 +300,9 @@ function reached(unit) {
 
 function update() {
   const count = lastFrame();
-  const done = run && frame === count;
+  const done = run && frame === count && !run.active;
   const squad = currentSquad();
-  const ordered = squad?.units.filter(unit => unit.goal) ?? [];
+  const ordered = squad?.units.filter(unit => unit.target) ?? [];
   updateUnitControls(squad);
   if (run?.events) paintMarks();
   let status = '等待运行';
@@ -284,8 +314,10 @@ function update() {
     if (ordered.length && ordered.every(reached)) {
       status = '已到达编组位';
     } else status = '部分单位未能到达';
-  } else if (run && !done) status = timer || rtsPlayback ? '正在回放' : '已暂停';
-  else if (mode === 'rts') status = squad?.units.length ? '左键框选，右键移动' : '编组起点空间不足';
+  } else if (run && !done) status = rtsPlayback && run.active ? '实时模拟中' :
+    timer || rtsPlayback ? '正在回放' : '已暂停';
+  else if (mode === 'rts') status = squad?.units.length ? '左键框选，右键移动' :
+    $('unit-type').value === 'manual' ? '请选择「添加单位」后点击地图' : '编组起点空间不足';
   if ($('status').textContent !== status) $('status').textContent = status;
   const result = done && run.result;
   const stats = result?.stats ?? counters;
@@ -299,8 +331,8 @@ function update() {
   const occupied = squad?.units.filter(unit => selected.has(unit.id)) ?? [];
   const rows = mode === 'rts' ? [
     ['模拟帧', squad?.tick ?? '—'], ['单位数量', squad?.units.length ?? '—'],
-    ['已选择', selected.size], ['到达编组位', ordered.filter(reached).length],
-    ...occupied.map(unit => ['单位 ' + unit.id, unit.side + ' × ' + unit.side + ' · ' + (unit.side ** 2) + ' 格', true]),
+    ['已选择', selected.size], ['到达编组位', ordered.filter(reached).length + ' / ' + ordered.length],
+    ...occupied.map(unit => ['单位 ' + unit.id + (unit.layer === 'air' ? '（飞行）' : '（地面）'), '', unit.id]),
   ] : [
     ...(hierarchical() ? [['抽象扩展', stats.abstract], ['细化路径格', stats.refined]] : [['已扩展', stats.expanded]]),
     ...(algorithm === 'jps' ? [['已扫描', stats.scanned], ['跳点事件', stats.jumps]] : []),
@@ -322,18 +354,19 @@ function update() {
       statsList.append(row);
     }
     if (row.firstChild.textContent !== label) row.firstChild.textContent = label;
-    if (row.lastChild.textContent !== String(value)) row.lastChild.textContent = value;
+    if (!footprint && row.lastChild.textContent !== String(value)) row.lastChild.textContent = value;
     row.classList.toggle('unit-footprint-count', Boolean(footprint));
+    row.lastChild.id = footprint ? 'unit-occupancy-' + footprint : '';
   }
   while (statsList.children.length > rows.length) statsList.lastChild.remove();
   const runLabel = timer || rtsPlayback ? 'Ⅱ 暂停' : run && !done ? '▶ 继续' : mode === 'rts' ? '▶ 回放移动' : '▶ 运行寻路';
   if ($('run').textContent !== runLabel) $('run').textContent = runLabel;
-  $('run').disabled = working || (mode === 'rts' && !count);
+  $('run').disabled = working || (mode === 'rts' && !count && !run?.active);
   $('timeline').max = count;
   $('timeline').value = frame;
   $('timeline').disabled = working || count === 0;
   $('progress').value = frame + ' / ' + count;
-  $('next').disabled = working || Boolean(done) || (mode === 'rts' && !count);
+  $('next').disabled = working || Boolean(done) || (mode === 'rts' && !count && !run?.active);
   $('reset').disabled = working || !frame;
   draw();
 }
@@ -344,6 +377,8 @@ function updateUnitControls(squad) {
   $('show-footprint-label').hidden = !rts;
   $('show-motion-lines-label').hidden = !rts;
   $('unit-performance').hidden = !rts;
+  $('collision-side').disabled = rts && working;
+  $('footprint-unit').disabled = rts && working;
   if (!rts) return;
   const field = $('footprint-unit');
   const units = squad?.units ?? [];
@@ -354,7 +389,8 @@ function updateUnitControls(squad) {
   }
   const actual = units.find(unit => String(unit.id) === field.value);
   $('collision-side').value = actual?.side ?? collisionSide();
-  sequencer.setData(run?.performance ?? preview?.units ?? units, run?.frames?.at(-1)?.tick ?? 0);
+  sequencer.setData(run?.performance ?? preview?.units ?? units, run?.frames?.at(-1)?.tick ?? 0,
+    run?.frames?.[0]?.tick ?? 0, run?.session);
   sequencer.seek(squad?.tick ?? 0);
 }
 
@@ -363,8 +399,10 @@ function draw() {
   drawFrame = requestAnimationFrame(now => {
     drawFrame = null;
     if (rtsPlayback) {
-      const next = Math.min(lastFrame(), rtsPlayback.from + (now - rtsPlayback.began) * rtsPlayback.rate / 1000);
-      rtsPlayback.cursor = Math.max(frame, next);
+      if (run.active && !run.pending && lastFrame() - frame < 2 && !working) void liveStep(run);
+      const elapsed = Math.max(0, Math.min(.1, (now - rtsPlayback.lastTime) / 1000));
+      rtsPlayback.lastTime = now;
+      rtsPlayback.cursor = Math.min(lastFrame(), rtsPlayback.cursor + elapsed * rtsPlayback.rate);
       if (Math.floor(rtsPlayback.cursor) > frame) advance(Math.floor(rtsPlayback.cursor) - frame);
     }
     paintView();
@@ -378,14 +416,34 @@ function paintView() {
   const tick = rtsTick();
   if (run?.scenario && (replayView?.run !== run || replayView.tick !== tick)) {
     syncTerrainAt(tick);
-    replayView = { run, tick, buildings: buildingsAt(run.scenario, tick),
+    const buildingBase = run.scenario.buildings;
+    const buildingEdit = run.scenario.edits.findLast(edit => edit.tick <= tick);
+    const sameBuildings = replayView?.run === run && replayView.buildingBase === buildingBase &&
+      replayView.buildingEdit === buildingEdit;
+    replayView = { run, tick, buildingBase, buildingEdit,
+      buildings: sameBuildings ? replayView.buildings : buildingsAt(run.scenario, tick),
       goal: run.scenario.moves.findLast(move => move.tick <= tick)?.target };
   } else if (!run?.scenario) {
     replayView = null;
   }
   const buildings = replayView?.buildings ?? terrain.buildings;
   const squad = currentSquad();
+  const visibleSquad = visualSquad(squad);
   const goal = replayView?.goal ?? terrain.goal;
+  let placement;
+  if (mode === 'rts' && brush === 'place' && hover) {
+    const unit = unitToPlace(hover);
+    placement = { ...unit, valid: squad.units.length < maxUnits &&
+      canPlaceUnit(terrain.grid, terrain.rts, buildings, unit, squad.units) };
+  }
+  for (const unit of visibleSquad?.units ?? []) {
+    if (!selected.has(unit.id)) continue;
+    const bounds = footprintBounds(unit.visualPosition ?? unit.position, unit.side);
+    const { width, height } = coveredCells(bounds);
+    const readout = $('unit-occupancy-' + unit.id);
+    const value = unit.side + ' × ' + unit.side + ' · ' + (width * height) + ' 格';
+    if (readout && readout.textContent !== value) readout.textContent = value;
+  }
   renderer.draw({
     ...terrain, goal, buildings, layer, hover, marks, markRevisions, selected, side: collisionSide(),
     showFootprint: $('show-footprint').checked,
@@ -394,11 +452,30 @@ function paintView() {
     sectorSize: hierarchical() && settings().show ? settings().sector : 0,
     flow: result?.field?.next,
     path: result && frame === run.events.length ? result.path : emptyPath,
-    squad: visualSquad(squad),
+    squad: visibleSquad, placement,
   });
   if (mode !== '3d') minimap.draw(terrain.grid, renderer.bounds(), terrain.start, goal, squad, terrain.rts, buildings);
   const coordinates = hover ? ['X ' + hover.x, 'Y ' + hover.y, ...(mode === '3d' ? ['Z ' + hover.z] : [])].join('  ') : '—';
   if ($('coordinates').textContent !== coordinates) $('coordinates').textContent = coordinates;
+  if (terrain.rts) {
+    const info = $('terrain-inspection');
+    const description = describeTerrain(hover, buildings);
+    if (info.textContent !== description) info.textContent = description;
+  }
+}
+
+function describeTerrain(point, buildings) {
+  if (!point) return '悬停格子查看通行限制';
+  const tile = terrain.rts.tile(point);
+  const building = buildingOccupies(terrain.grid, buildings, point);
+  const ground = tile.ground || building;
+  if (ground && tile.air) return '该格阻挡地面和飞行单位';
+  if (building) return '建筑占地 · 飞行单位可通过';
+  if (ground) return '地面阻挡 · 飞行单位可通过';
+  if (tile.air) return '禁飞区 · 阻挡飞行单位';
+  if (tile.ramp) return '坡道 · 地面单位可上下高地';
+  if (tile.height) return '高地 · 地面单位经坡道上下';
+  return '平地 · 地面和飞行单位可通过';
 }
 
 function buildingsAt(scenario, tick) {
@@ -419,7 +496,7 @@ function makeScenario() {
   const type = $('unit-type').value;
   const { start, grid, rts, buildings } = terrain;
   const side = collisionSide();
-  const layers = type === 'heavy' ? ['ground', 'ground'] : type === 'air' ? ['air', 'air', 'air'] :
+  const layers = type === 'manual' ? [] : type === 'heavy' ? ['ground', 'ground'] : type === 'air' ? ['air', 'air', 'air'] :
     ['ground', 'ground', 'ground', ...(type === 'mixed' ? ['air', 'air'] : [])];
   const taken = new Set();
   const buildingsOccupied = new Set();
@@ -436,7 +513,7 @@ function makeScenario() {
       }
     }
   }
-  const units = [];
+  const units = type === 'manual' ? [...(terrain.manualUnits ?? [])] : [];
   for (const layer of layers) {
     for (const position of candidates()) {
       if (grid.id(position) < 0) continue;
@@ -465,27 +542,36 @@ function visualSquad(squad = currentSquad()) {
   const progress = rtsPlayback.cursor - frame;
   if (progress <= 0 || next?.tick !== squad.tick + 1) return squad;
   return { ...squad, units: squad.units.map((unit, index) => {
-    const p = unit.position, { position: to, path, goal } = next.units[index];
+    const p = unit.position, { position: to, path, goal, side } = next.units[index];
     const moving = p.x !== to.x || p.y !== to.y;
-    return { ...unit, goal, path: moving ? [to, ...path] : path,
+    return { ...unit, side, goal, path: moving ? [to, ...path] : path,
       visualPosition: { x: p.x + (to.x - p.x) * progress, y: p.y + (to.y - p.y) * progress } };
   }) };
 }
 
 async function loadRun(scenario, at = 0) {
-  const requestedTick = run?.frames?.[at]?.tick ?? at;
   const requestId = ++generation;
+  closeNativeRts(run?.session);
+  if (scenario) run = null;
   working = true;
   failure = '';
   update();
   try {
-    const result = scenario ? await replayNative(scenario) :
-      await searchNative(terrain, algorithm, { ...settings(), side: collisionSide() });
-    if (requestId !== generation) return false;
-    run = scenario ? { ...result, scenario } : result;
-    if (scenario) terrain.buildings = buildingsAt(scenario, Infinity);
-    frame = scenario ? Math.max(0, run.frames.findLastIndex(snapshot => snapshot.tick <= requestedTick)) :
-      Math.min(at, lastFrame());
+    if (scenario) {
+      const { id, packet } = await startNativeRts(scenario);
+      if (requestId !== generation) {
+        closeNativeRts(id);
+        return false;
+      }
+      run = { ...packet, scenario, session: id };
+      frame = 0;
+      rtsHistory = false;
+    } else {
+      const result = await searchNative(terrain, algorithm, { ...settings(), side: collisionSide() });
+      if (requestId !== generation) return false;
+      run = result;
+      frame = Math.min(at, lastFrame());
+    }
     resetMarks();
     return true;
   } catch (error) {
@@ -499,9 +585,147 @@ async function loadRun(scenario, at = 0) {
   }
 }
 
+function appendLivePacket(live, packet) {
+  for (const snapshot of packet.frames) {
+    if (snapshot.tick === live.frames.at(-1)?.tick) live.frames[live.frames.length - 1] = snapshot;
+    else live.frames.push(snapshot);
+  }
+  live.active = packet.active;
+  const overflow = Math.max(0, live.frames.length - rtsHistoryLimit);
+  if (overflow) {
+    live.frames.splice(0, overflow);
+    frame = Math.max(0, frame - overflow);
+    if (rtsPlayback) rtsPlayback.cursor = Math.max(0, rtsPlayback.cursor - overflow);
+    const first = live.frames[0].tick;
+    const scenario = live.scenario;
+    if (scenario.edits[0]?.tick < first) {
+      scenario.buildings = [...buildingsAt(scenario, first - 1)];
+      scenario.edits = scenario.edits.filter(edit => edit.tick >= first);
+    }
+    if (scenario.changes[0]?.tick < first) {
+      for (const change of scenario.changes) {
+        if (change.tick >= first) break;
+        scenario.rts.flags[change.id] = change.value;
+      }
+      scenario.changes = scenario.changes.filter(change => change.tick >= first);
+    }
+    const lastMove = scenario.moves.findLastIndex(move => move.tick < first);
+    if (lastMove > 0) scenario.moves.splice(0, lastMove);
+  }
+  const first = live.frames[0].tick;
+  live.performance = packet.performance.map(group => {
+    const samples = live.performance.find(row => row.id === group.id)?.samples ?? [];
+    for (const sample of group.samples) {
+      const previous = samples.at(-1);
+      if (previous?.[0] !== sample[0]) {
+        samples.push(sample);
+        continue;
+      }
+      previous[1] += sample[1];
+      previous[2] += sample[2];
+      for (let i = 3; i < sample.length; i += 3) {
+        let slot = 3;
+        while (slot < previous.length && previous[slot] !== sample[i]) slot += 3;
+        if (slot === previous.length) previous.push(...sample.slice(i, i + 3));
+        else {
+          previous[slot + 1] += sample[i + 1];
+          previous[slot + 2] += sample[i + 2];
+        }
+      }
+    }
+    const expired = samples.findIndex(sample => sample[0] >= first);
+    if (expired < 0) samples.length = 0;
+    else if (expired) samples.splice(0, expired);
+    return { ...group, samples };
+  });
+}
+
+async function liveStep(live) {
+  if (live.pending) return live.pending;
+  live.pending = (async () => {
+    try {
+      const packet = await stepNativeRts(live.session, 1);
+      if (run !== live) return false;
+      appendLivePacket(live, packet);
+      if (!live.active && frame === lastFrame() && !working) pause();
+      update();
+      return true;
+    } catch (error) {
+      if (run === live) {
+        live.active = false;
+        failure = error.message;
+        pause();
+        update();
+      }
+      return false;
+    } finally {
+      live.pending = null;
+    }
+  })();
+  return live.pending;
+}
+
+function scenarioAtPlayhead() {
+  const tick = rtsTick();
+  syncTerrainAt(tick);
+  const buildings = buildingsAt(run.scenario, tick);
+  return { ...run.scenario, rts: { flags: terrain.rts.flags.slice() }, buildings: [...buildings],
+    units: currentSquad().units.map(({ id, position, side, layer }) => ({ id, position, side, layer })),
+    moves: [], edits: [], changes: [] };
+}
+
+async function issueRts(actions) {
+  if (working) return;
+  const newSession = !run?.session || (rtsHistory && frame < lastFrame());
+  // The command is applied at the native frontier. Buffered frames already
+  // describe the safe motion from the interpolated pose to that boundary.
+  const preservePlayback = !newSession && Boolean(rtsPlayback) && actions[0]?.type === 0;
+  if (!preservePlayback) pause();
+  if (newSession) {
+    const scenario = run?.session ? scenarioAtPlayhead() : preview ?? makeScenario();
+    if (!scenario.units.length || !await loadRun(scenario)) return;
+  }
+  const live = run;
+  working = true;
+  failure = '';
+  update();
+  try {
+    if (live.pending && !await live.pending) return;
+    if (run !== live) return;
+    const packet = await stepNativeRts(live.session, 1, actions);
+    if (run !== live) return;
+    const tick = packet.frames[0].tick;
+    const scenario = live.scenario;
+    for (const [i, action] of actions.entries()) {
+      if (packet.rejected.includes(i)) continue;
+      if (action.type === 0) scenario.moves.push({ tick, target: action.target });
+      else if (action.type === 1) scenario.edits.push({ tick, id: action.id, enabled: Boolean(action.value) });
+      else if (action.type === 2) scenario.changes.push({ tick, id: action.id, value: action.value });
+    }
+    terrain.buildings = buildingsAt(scenario, Infinity);
+    replayView = null;
+    if (!preservePlayback) frame = lastFrame();
+    appendLivePacket(live, packet);
+    rtsHistory = false;
+    if (packet.rejected.length) failure = '部分修改会与现有单位或地形重叠，已跳过。';
+  } catch (error) {
+    if (run === live) failure = error.message;
+  } finally {
+    if (run === live) {
+      working = false;
+      if (!preservePlayback && (live.active || frame < lastFrame())) play();
+      else {
+        if (frame === lastFrame() && !live.active) pause();
+        update();
+      }
+    }
+  }
+}
+
 async function prepare() {
   if (mode !== 'rts') return loadRun(null);
   const scenario = makeScenario();
+  if (!scenario.units.length) return false;
   if (scenario.units.some(unit => terrain.grid.id(unit.position) < 0)) {
     failure = '编组起点空间不足';
     update();
@@ -516,16 +740,18 @@ function lastFrame() {
 
 function advance(amount) {
   frame = Math.min(frame + amount, lastFrame());
-  if (frame === lastFrame()) pause();
+  if (frame === lastFrame()) {
+    rtsHistory = false;
+    if (!run?.active && !working) pause();
+  }
   update();
 }
 
 function play() {
   const rate = Number($('speed').value);
-  if (mode === 'rts' && frame < lastFrame()) {
+  if (mode === 'rts' && (frame < lastFrame() || run?.active)) {
     const rates = { 30: 2, 150: 8, 600: 18, 2400: 36 };
-    const stride = Math.max(1, Math.ceil((lastFrame() - frame) / 600));
-    rtsPlayback = { from: frame, began: performance.now(), rate: rates[rate] * stride, cursor: frame };
+    rtsPlayback = { lastTime: performance.now(), rate: rates[rate], cursor: frame };
   } else if (mode !== 'rts') {
     timer = setInterval(() => advance(rate / 30), 1000 / 30);
   }
@@ -542,40 +768,24 @@ async function editBuilding(id, p) {
     const touched = [id, ...[
       { x: p.x + 1, y: p.y }, { x: p.x, y: p.y + 1 }, { x: p.x + 1, y: p.y + 1 },
     ].map(cell => terrain.grid.id(cell))];
-    const occupied = currentSquad()?.units.filter(unit => unit.layer === 'ground')
-      .flatMap(unit => terrain.rts.footprintCells(unit.position, unit.side)) ?? [];
+    const occupied = [...currentSquad().units, ...manualRoster()].filter(unit => unit.layer === 'ground')
+      .flatMap(unit => terrain.rts.footprintCells(unit.position, unit.side));
     if (touched.some(cell => cell < 0 || occupied.includes(cell))) return;
   }
   if (!scenario) {
+    terrain.buildings = new Set(terrain.buildings);
     if (enabled) terrain.buildings.add(id);
     else terrain.buildings.delete(id);
     invalidate();
     return;
   }
-  const resume = Boolean(timer || rtsPlayback);
-  pause();
-  const edits = [...scenario.edits.filter(edit => edit.tick <= tick), { tick, id, enabled }];
-  const moves = scenario.moves.filter(move => move.tick <= tick);
-  const changes = scenario.changes.filter(change => change.tick <= tick);
-  if (await loadRun({ ...scenario, edits, moves, changes }, frame) && (resume || frame < lastFrame())) play();
+  await issueRts([{ type: 1, id, value: Number(enabled) }]);
 }
 
 async function moveSelected(target) {
   if (working || !selected.size) return;
-  pause();
-  const at = frame;
-  const tick = rtsTick();
-  const scenario = run?.scenario ?? preview ?? makeScenario();
-  if (tick > 50000 || scenario.moves.length >= 512) {
-    failure = '回放已达到长度上限，重设地图后可重新开始。';
-    update();
-    return;
-  }
   const mask = [...selected].reduce((bits, id) => bits | (1 << (id - 1)), 0);
-  const moves = [...scenario.moves.filter(move => move.tick <= tick), { tick, target, mask }];
-  const edits = scenario.edits.filter(edit => edit.tick <= tick);
-  const changes = scenario.changes.filter(change => change.tick <= tick);
-  if (await loadRun({ ...scenario, moves, edits, changes }, at) && frame < lastFrame()) play();
+  await issueRts([{ type: 0, target, mask }]);
 }
 
 const tileFlags = tile => (tile.height ? 1 : 0) | (tile.ramp ? 2 : 0) | (tile.ground ? 4 : 0) | (tile.air ? 8 : 0);
@@ -585,10 +795,10 @@ function syncTerrainAt(tick) {
   const scenario = run?.scenario;
   if (!scenario || mode !== 'rts') return;
   const next = new Map();
-  const rejected = new Set(run.rejectedChanges);
-  scenario.changes.forEach((change, index) => {
-    if (change.kind === 0 && change.tick <= tick && !rejected.has(index)) next.set(change.id, change.value);
-  });
+  for (const change of scenario.changes) {
+    if (change.tick > tick) break;
+    next.set(change.id, change.value);
+  }
   for (const [id] of displayedTileChanges) {
     if (!next.has(id)) terrain.rts.setTile(terrain.grid.point(id), decodeTile(scenario.rts.flags[id]));
   }
@@ -600,24 +810,7 @@ function syncTerrainAt(tick) {
 
 async function applyChanges(items) {
   if (!items.length || working || mode !== 'rts') return;
-  const scenario = run?.scenario ?? preview ?? makeScenario();
-  if (!scenario.units.length) return;
-  pause();
-  const tick = rtsTick();
-  const changes = scenario.changes.filter(change => change.tick <= tick);
-  const offset = changes.length;
-  changes.push(...items.map(item => ({ ...item, tick })));
-  const branch = {
-    ...scenario, changes, moves: scenario.moves.filter(move => move.tick <= tick),
-    edits: scenario.edits.filter(edit => edit.tick <= tick),
-  };
-  if (await loadRun(branch, frame)) {
-    if (run.rejectedChanges.some(index => index >= offset)) {
-      failure = '部分修改会与现有单位或地形重叠，已跳过。';
-      update();
-    }
-    if (frame < lastFrame()) play();
-  }
+  await issueRts(items.map(({ kind, id, value }) => ({ type: kind ? 3 : 2, id, value })));
 }
 
 function flushTileEdits() {
@@ -646,11 +839,16 @@ function selectUnit(point, extend, pointer) {
     if (selected.has(hit.id)) selected.delete(hit.id);
     else selected.add(hit.id);
   }
+  updateUnitSelection(hit?.id);
+}
+
+function updateUnitSelection(preferred) {
+  const field = $('footprint-unit');
+  const current = Number(field.value);
+  const id = selected.has(preferred) ? preferred : selected.has(current) ? current :
+    (selected.values().next().value ?? 0);
+  field.value = String(id);
   update();
-  if (hit && selected.has(hit.id)) {
-    $('footprint-unit').value = hit.id;
-    updateUnitControls(currentSquad());
-  }
 }
 
 function clearMarquee() {
@@ -670,11 +868,53 @@ function selectionRect(event) {
     width: Math.abs(p.x - marquee.x), height: Math.abs(p.y - marquee.y) };
 }
 
+function manualRoster() {
+  return $('unit-type').value === 'manual' ? terrain.manualUnits ?? [] : [];
+}
+
+function unitToPlace(position) {
+  return { position, side: Number($('placement-side').value), layer: $('placement-layer').value };
+}
+
+function editManualRoster(point, sideChange) {
+  if (working) return;
+  const units = currentSquad().units.map(({ id, position, side, layer }) => ({ id, position, side, layer }));
+  const { grid, rts } = terrain;
+  const tick = rtsTick();
+  const scenario = run?.scenario;
+  syncTerrainAt(tick);
+  const buildings = scenario ? buildingsAt(scenario, tick) : terrain.buildings;
+  const hit = sideChange ? units.find(unit => unit.id === sideChange.id) :
+    brush === 'remove-unit' ? units.find(unit => rts.footprintCells(unit.position, unit.side).includes(grid.id(point))) : null;
+  if ((sideChange || brush === 'remove-unit') && !hit) return;
+  const edited = sideChange ? { ...hit, side: sideChange.side } : hit ? null : unitToPlace(point);
+  const other = units.filter(unit => unit !== hit);
+  if (edited && (other.length >= maxUnits || !canPlaceUnit(grid, rts, buildings, edited, other))) {
+    failure = other.length >= maxUnits ? '最多摆放 16 个单位' : '该占地与地形或其他单位冲突，或超出地图';
+    update();
+    return;
+  }
+  if (sideChange) units[units.indexOf(hit)] = edited;
+  terrain.manualUnits = (sideChange ? units : edited ? [...other, edited] : other)
+    .map((unit, index) => ({ ...unit, id: index + 1 }));
+  $('unit-type').value = 'manual';
+  terrain.buildings = buildings;
+  if (!sideChange) {
+    selected.clear();
+    $('footprint-unit').value = '0';
+  }
+  invalidate();
+  refreshControls();
+}
+
 function paint(p, clearReplay = true) {
   const { grid, rts } = terrain;
   const id = grid.id(p);
   if (id < 0) return false;
-  if (brush === 'start' || brush === 'goal') {
+  if (brush === 'place' || brush === 'remove-unit') {
+    editManualRoster(p);
+    return false;
+  } else if (brush === 'start' || brush === 'goal') {
     if (!grid.open(id) || (rts && !rts.tile(p))) return false;
     terrain[brush] = p;
   } else if (rts && brush === 'building') {
@@ -682,9 +922,12 @@ function paint(p, clearReplay = true) {
     return false;
   } else if (rts) {
     const changes = {
+      'block-all': { ground: true, air: true },
       wall: { ground: true }, air: { air: true }, cliff: { height: 1, ramp: false },
       ramp: { height: 1, ramp: true }, erase: { height: 0, ramp: false, ground: false, air: false },
     };
+    if (manualRoster().some(unit => (unit.layer === 'air' ? changes[brush].air : changes[brush].ground) &&
+        rts.footprintCells(unit.position, unit.side).includes(id))) return false;
     if (run?.scenario) {
       if (working) return false;
       pause();
@@ -752,7 +995,7 @@ canvas.onpointerdown = event => {
   }
   hover = p;
   paint(p);
-  if (!['building', 'start', 'goal'].includes(brush)) {
+  if (!['building', 'start', 'goal', 'place', 'remove-unit'].includes(brush)) {
     lastPaint = p;
     canvas.setPointerCapture(event.pointerId);
   }
@@ -804,7 +1047,7 @@ canvas.onpointerup = event => {
     if (b.x < rect.x + rect.width && b.x + b.width > rect.x &&
         b.y < rect.y + rect.height && b.y + b.height > rect.y) selected.add(unit.id);
   }
-  update();
+  updateUnitSelection();
 };
 canvas.onpointerleave = () => { hover = null; draw(); };
 canvas.oncontextmenu = event => { if (mode === 'rts') event.preventDefault(); };
@@ -857,16 +1100,35 @@ $('lab-tab').onclick = () => {
 };
 $('layers').onchange = event => { layer = Number(event.target.value); hover = null; draw(); };
 $('unit-type').onchange = () => {
-  if ($('unit-type').value === 'heavy') footprints.rts = 3;
-  selected.clear(); invalidate(); refreshControls();
+  const type = $('unit-type').value;
+  if (type === 'heavy') footprints.rts = 3;
+  selected.clear();
+  invalidate();
+  setRosterBrush(type === 'manual' ? 'place' : 'select');
 };
+$('select-unit').onclick = () => setRosterBrush('select');
+$('place-unit').onclick = () => {
+  if ($('unit-type').value !== 'manual' && brush !== 'place') $('placement-side').value = collisionSide();
+  setRosterBrush(brush === 'place' ? 'select' : 'place');
+};
+$('remove-unit').onclick = () => setRosterBrush(brush === 'remove-unit' ? 'select' : 'remove-unit');
+window.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || mode !== 'rts' || $('map-view').hidden ||
+      !['place', 'remove-unit'].includes(brush) || event.target instanceof HTMLSelectElement) return;
+  event.preventDefault();
+  setRosterBrush('select');
+});
+$('placement-side').onchange = draw;
+$('placement-layer').onchange = draw;
 $('footprint-unit').onchange = () => updateUnitControls(currentSquad());
 $('show-footprint').onchange = draw;
 $('show-motion-lines').onchange = draw;
 $('collision-side').onchange = event => {
   const id = Number($('footprint-unit').value);
   if (mode === 'rts' && id) {
-    void applyChanges([{ kind: 1, id, value: Number(event.target.value) }]);
+    const side = Number(event.target.value);
+    if ($('unit-type').value === 'manual' && !run?.scenario?.moves.length) editManualRoster(null, { id, side });
+    else void applyChanges([{ kind: 1, id, value: side }]);
     return;
   }
   footprints[mode] = Number(event.target.value);
@@ -878,7 +1140,8 @@ $('preset').onclick = () => switchWorld(mode, true);
 $('clear').onclick = () => {
   if (mode === '2d') updateMapSize(terrain.grid.width, terrain.grid.height, false);
   else if (mode === 'rts') {
-    worlds.set('rts', { ...resizeTerrain(terrain, terrain.grid.width, terrain.grid.height, false), view: terrain.view });
+    worlds.set('rts', { ...resizeTerrain(terrain, terrain.grid.width, terrain.grid.height, false),
+      manualUnits: terrain.manualUnits, view: terrain.view });
     switchWorld('rts');
   }
   else switchWorld(mode, false);
@@ -901,7 +1164,11 @@ $('rts-size').onsubmit = event => {
   if (mode !== 'rts') return;
   const width = Number($('rts-width').value), height = Number($('rts-height').value);
   if (width === terrain.grid.width && height === terrain.grid.height) return;
-  worlds.set('rts', { ...resizeTerrain(terrain, width, height), view: {} });
+  const resized = resizeTerrain(terrain, width, height);
+  const manualUnits = (terrain.manualUnits ?? []).filter(unit =>
+    canPlaceUnit(resized.grid, resized.rts, resized.buildings, unit, []))
+    .map((unit, index) => ({ ...unit, id: index + 1 }));
+  worlds.set('rts', { ...resized, manualUnits, view: {} });
   switchWorld('rts');
 };
 $('random-map').onsubmit = event => {
@@ -959,13 +1226,23 @@ $('pan-map').onclick = () => {
 $('run').onclick = async () => {
   if (timer || rtsPlayback) { pause(); update(); return; }
   if ((!run || failure) && !await prepare()) return;
-  if (frame === lastFrame()) frame = 0;
+  if (frame === lastFrame() && !run?.active) {
+    frame = 0;
+    rtsHistory = mode === 'rts' && lastFrame() > 0;
+  }
   play();
 };
-$('next').onclick = async () => { pause(); if (run || await prepare()) advance(1); };
-$('reset').onclick = () => { pause(); frame = 0; update(); };
-$('timeline').oninput = event => { pause(); frame = Number(event.target.value); update(); };
+$('next').onclick = async () => {
+  pause();
+  if (!run && !await prepare()) return;
+  const live = run;
+  if (frame === lastFrame() && live.active && !await liveStep(live)) return;
+  if (run === live) advance(1);
+};
+$('reset').onclick = () => { pause(); frame = 0; rtsHistory = true; update(); };
+$('timeline').oninput = event => { pause(); frame = Number(event.target.value); rtsHistory = frame < lastFrame(); update(); };
 $('speed').onchange = () => { if (timer || rtsPlayback) { pause(); play(); } };
+window.addEventListener('pagehide', event => { if (!event.persisted) closeNativeRts(run?.session); });
 
 switchWorld('2d');
 void loadRun(null, Infinity);

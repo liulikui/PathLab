@@ -4,7 +4,7 @@ function(pathlab_embed_ui root output)
     set(index 0)
     foreach(path IN ITEMS
             app/index.html app/style.css app/main.js app/lab.js app/native.js app/map-model.js app/render.js
-            app/terrain.js app/minimap.js app/sequencer.js examples/integrate.c examples/integrate.cpp)
+            app/terrain.js app/minimap.js app/sequencer.js app/occupancy.js examples/integrate.c examples/integrate.cpp)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${root}/${path}")
         file(READ "${root}/${path}" hex HEX)
         string(LENGTH "${hex}" length)

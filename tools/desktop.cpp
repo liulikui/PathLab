@@ -12,6 +12,7 @@
 #include <charconv>
 #include <chrono>
 #include <future>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -138,10 +139,89 @@ private:
 };
 
 struct Session {
+    struct Live {
+        std::mutex mutex;
+        std::unique_ptr<RtsSession> simulation;
+        std::chrono::steady_clock::time_point used;
+    };
     std::string host, origin;
     std::atomic<bool> stopped{false};
     std::mutex lab;
+    std::mutex live_mutex;
+    std::map<unsigned, std::shared_ptr<Live>> live;
+    unsigned next_live = 0;
 };
+
+void serve_rts(SOCKET client, Session& session, const Request& request) {
+    using Clock = std::chrono::steady_clock;
+    const auto path = std::string_view(request.path).substr(9);
+    try {
+        std::istringstream input(request.body);
+        std::ostringstream output;
+        if (path == "start") {
+            auto live = std::make_shared<Session::Live>();
+            unsigned id;
+            {
+                std::lock_guard lock(session.live_mutex);
+                const auto now = Clock::now();
+                for (auto it = session.live.begin(); it != session.live.end();) {
+                    if (it->second.use_count() == 1 && now - it->second->used > std::chrono::minutes(30)) {
+                        it = session.live.erase(it);
+                    } else ++it;
+                }
+                if (session.live.size() >= 4) {
+                    return respond(client, "503 Service Unavailable", json, "{\"error\":\"RTS 会话数已达上限\"}");
+                }
+                id = ++session.next_live;
+                live->used = now;
+                session.live.emplace(id, live);
+            }
+            try {
+                std::lock_guard lock(live->mutex);
+                live->simulation = std::make_unique<RtsSession>(input, output);
+            } catch (...) {
+                std::lock_guard lock(session.live_mutex);
+                session.live.erase(id);
+                throw;
+            }
+            return respond(client, "200 OK", json,
+                           "{\"id\":" + std::to_string(id) + ",\"packet\":" + output.str() + "}");
+        }
+        const auto slash = path.find('/');
+        if (slash == path.npos) return respond(client, "404 Not Found", json, "{\"error\":\"未知 RTS 接口\"}");
+        const auto verb = path.substr(0, slash);
+        const auto token = path.substr(slash + 1);
+        unsigned id;
+        const auto parsed = std::from_chars(token.data(), token.data() + token.size(), id);
+        if (parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size()) {
+            return respond(client, "400 Bad Request", json, "{\"error\":\"无效的 RTS 会话\"}");
+        }
+        std::shared_ptr<Session::Live> live;
+        {
+            std::lock_guard lock(session.live_mutex);
+            const auto found = session.live.find(id);
+            if (verb == "close") {
+                if (found != session.live.end()) session.live.erase(found);
+                return respond(client, "200 OK", json, "{}");
+            }
+            if (verb != "step" || found == session.live.end()) {
+                return respond(client, "404 Not Found", json, "{\"error\":\"RTS 会话已关闭\"}");
+            }
+            live = found->second;
+            live->used = Clock::now();
+        }
+        {
+            std::lock_guard lock(live->mutex);
+            if (!live->simulation) throw std::runtime_error("RTS session not ready");
+            live->simulation->advance(input, output);
+        }
+        respond(client, "200 OK", json, output.str());
+    } catch (const std::exception& error) {
+        const auto message = std::string_view(error.what()) == "Invalid or overlapping unit spawn"
+            ? "{\"error\":\"编组起点空间不足\"}" : "{\"error\":\"RTS 实时模拟失败\"}";
+        respond(client, "422 Unprocessable Content", json, message);
+    }
+}
 
 void serve_request(SOCKET client, Session& session) {
     const Socket socket{client};
@@ -164,6 +244,7 @@ void serve_request(SOCKET client, Session& session) {
         }
     }
     if (request.method == "POST" && request.app_header) {
+        if (request.path.rfind("/api/rts/", 0) == 0) return serve_rts(client, session, request);
         if (request.path == "/api/exit") {
             respond(client, "200 OK", plain, "已退出。");
             session.stopped = true;

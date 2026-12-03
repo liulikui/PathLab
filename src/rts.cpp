@@ -128,10 +128,22 @@ auto measured(UnitState& state, std::uint64_t tick, bool timeline, const char* n
     ++record.calls;
     record.elapsed_ns += elapsed;
     if (timeline) {
+        auto& apis = state.profile_apis;
+        const auto found = std::find(apis.begin(), apis.end(), name);
+        const auto api = static_cast<std::size_t>(found - apis.begin());
+        if (found == apis.end()) apis.emplace_back(name);
         auto& samples = state.profile_timeline;
-        if (samples.empty() || samples.back().tick != tick) samples.push_back({tick, {}});
-        ++samples.back().total.calls;
-        samples.back().total.elapsed_ns += elapsed;
+        if (samples.empty() || samples.back().tick != tick) samples.push_back({tick, {}, {}});
+        auto& sample = samples.back();
+        auto call = std::find_if(sample.calls.begin(), sample.calls.end(), [api](const auto& item) { return item.api == api; });
+        if (call == sample.calls.end()) {
+            sample.calls.push_back({api, {}});
+            call = std::prev(sample.calls.end());
+        }
+        ++sample.total.calls;
+        sample.total.elapsed_ns += elapsed;
+        ++call->total.calls;
+        call->total.elapsed_ns += elapsed;
     }
     return result;
 }
@@ -290,6 +302,7 @@ void Squad::command(Point target, const std::vector<std::int32_t>& selected_ids)
 
 void Squad::plan(const std::vector<std::int32_t>& selected_ids) {
     const auto& grid = map_.grid();
+    idle_steps_ = 0;
     command_revision_ = map_.revision();
     if (index_revision_ != command_revision_) {
         indexes_.clear();
@@ -429,18 +442,129 @@ void Squad::refine(UnitState& state, const Graph& graph) {
         if (part.path.size() > 1) state.path.assign(part.path.begin() + 1, part.path.end());
         return;
     }
-    const auto terrain = map_.graph(unit.layer, unit.radius, {}, unit_side(unit));
     auto local = measured(state, tick_, options_.profile_timeline, "search / segment detour", [&] {
         return search(graph, unit.position, state.waypoints[state.next_waypoint], {Algorithm::astar, options_.max_expanded});
     });
     if (local.status == SearchStatus::found) {
         ++state.next_waypoint;
         if (local.path.size() > 1) state.path.assign(local.path.begin() + 1, local.path.end());
+        return;
+    }
+    // A blocked portal or region representative need not block the destination.
+    // This repair consumes the same scheduled refinement turn as the failed segment.
+    const auto budget = options_.max_expanded ? std::min<std::uint64_t>(8192, options_.max_expanded) : 8192;
+    auto direct = measured(state, tick_, options_.profile_timeline, "search / blocked segment repair", [&] {
+        return search(graph, unit.position, *state.goal, {Algorithm::astar, budget});
+    });
+    if (direct.status == SearchStatus::found) {
+        state.path.assign(direct.path.begin() + 1, direct.path.end());
+        state.waypoints.clear();
+        state.next_waypoint = 0;
     } else if (measured(state, tick_, options_.profile_timeline, "search / segment connectivity", [&] {
-        return search(*terrain, unit.position, state.waypoints[state.next_waypoint], {Algorithm::astar, options_.max_expanded});
+        const auto terrain = map_.graph(unit.layer, unit.radius, {}, unit_side(unit));
+        return search(*terrain, unit.position, state.waypoints[state.next_waypoint], {Algorithm::astar, budget});
     }).status == SearchStatus::unreachable) {
         state.waypoints.clear();
         state.next_waypoint = 0;
+    }
+}
+
+std::unique_ptr<Graph> Squad::movement_graph(const UnitState& state) const {
+    const auto& unit = state.unit;
+    std::vector<Cell> occupied;
+    for (const auto& other : units_) {
+        if (&other == &state || occupancy_group(other.unit.layer) != occupancy_group(unit.layer)) continue;
+        const auto cells = map_.footprint_cells_side(other.unit.position, unit_side(other.unit));
+        occupied.insert(occupied.end(), cells.begin(), cells.end());
+    }
+    return map_.graph(unit.layer, unit.radius, occupied, unit_side(unit));
+}
+
+void Squad::recover_formation() {
+    const auto& grid = map_.grid();
+    const auto budget = options_.max_expanded ? std::min<std::uint64_t>(8192, options_.max_expanded) : 8192;
+    for (auto& state : units_) {
+        if (!state.goal || !state.target) continue;
+        const auto& unit = state.unit;
+        const auto start = grid.id(unit.position), goal = grid.id(*state.goal), target = grid.id(*state.target);
+        if (start == goal) continue;
+        const auto graph = measured(state, tick_, options_.profile_timeline, "RtsMap::graph", [&] {
+            return movement_graph(state);
+        });
+        // A settled unit may close access to the original slot for a wide follower.
+        // Keep the search near the formation and reuse A* expansions for reachability.
+        const auto radius = grid.estimate(goal, target) + 20 * unit_side(unit);
+        using Candidate = std::tuple<Cost, Cost, Cell>;
+        Candidate best{infinite_cost, infinite_cost, no_cell};
+        const auto query = [&](Cell destination, const std::function<void(const Event&)>& observe = {}) {
+            return measured(state, tick_, options_.profile_timeline, "search / formation recovery", [&] {
+                return search(*graph, unit.position, grid.point(destination), {Algorithm::astar, budget, observe});
+            });
+        };
+        Cell preferred = goal;
+        if (!graph->open(preferred)) {
+            Candidate nearest{infinite_cost, infinite_cost, no_cell};
+            const auto slot = *state.goal;
+            const int extent = 4 * unit_side(unit);
+            for (int y = std::max(0, slot.y - extent); y <= std::min(grid.height() - 1, slot.y + extent); ++y) {
+                for (int x = std::max(0, slot.x - extent); x <= std::min(grid.width() - 1, slot.x + extent); ++x) {
+                    const auto cell = grid.id({x, y});
+                    const auto distance = grid.estimate(cell, target);
+                    const Candidate candidate{distance, grid.estimate(cell, start), cell};
+                    if (cell != start && distance <= radius && candidate < nearest && graph->open(cell)) nearest = candidate;
+                }
+            }
+            preferred = std::get<2>(nearest);
+        }
+        SearchResult route;
+        if (preferred != no_cell) {
+            route = query(preferred, [&](const Event& event) {
+                if (event.type != EventType::expand || event.cell == start) return;
+                const auto distance = grid.estimate(event.cell, target);
+                if (distance <= radius) best = std::min(best, Candidate{distance, event.cost, event.cell});
+            });
+        }
+        if (route.status != SearchStatus::found) {
+            const auto here = grid.estimate(start, target);
+            if (here < grid.estimate(goal, target) && here <= std::get<0>(best)) {
+                // The unit is already at a better slot than its blocked assignment.
+                state.goal = unit.position;
+                state.path.clear();
+                state.waypoints.clear();
+                state.next_waypoint = 0;
+                continue;
+            }
+            if (std::get<2>(best) != no_cell) route = query(std::get<2>(best));
+        }
+        if (route.status != SearchStatus::found || route.path.size() < 2) continue;
+        // Recover one unit at a time, keeping the other units' live collision profiles.
+        state.goal = route.path.back();
+        state.path.assign(route.path.begin() + 1, route.path.end());
+        state.waypoints.clear();
+        state.next_waypoint = 0;
+        return;
+    }
+}
+
+void Squad::prefetch_segment() {
+    for (std::size_t i = 0; i < units_.size(); ++i) {
+        auto& state = units_[(i + tick_) % units_.size()];
+        if (state.path.empty() || state.path.size() > 2 || state.next_waypoint >= state.waypoints.size()) continue;
+        const auto& unit = state.unit;
+        const auto& index = indexes_.at({unit.layer, unit_side(unit)});
+        auto segment = measured(state, tick_, options_.profile_timeline, "Hierarchy::prefetch", [&] {
+            return index->refine(state.path.back(), state.waypoints[state.next_waypoint]);
+        });
+        if (segment.status != SearchStatus::found) return;
+        const auto terrain = map_.graph(unit.layer, unit.radius, {}, unit_side(unit));
+        for (std::size_t j = 1; j < segment.path.size(); ++j) {
+            const auto next = terrain->id(segment.path[j]);
+            const auto edges = terrain->neighbors(terrain->id(segment.path[j - 1]));
+            if (std::none_of(edges.begin(), edges.end(), [next](Edge edge) { return edge.cell == next; })) return;
+        }
+        state.path.insert(state.path.end(), segment.path.begin() + 1, segment.path.end());
+        ++state.next_waypoint;
+        return;
     }
 }
 
@@ -453,6 +577,7 @@ void Squad::step() {
     }
     const auto& grid = map_.grid();
     bool segment_spent = false;
+    bool moved = false;
     std::vector<Point> previous;
     if (options_.shared_unit_occupancy) {
         previous.reserve(units_.size());
@@ -463,14 +588,8 @@ void Squad::step() {
         auto& state = units_[index];
         auto& unit = state.unit;
         if (!state.goal || grid.id(unit.position) == grid.id(*state.goal)) continue;
-        std::vector<Cell> occupied;
-        for (const auto& other : units_) {
-            if (&other == &state || occupancy_group(other.unit.layer) != occupancy_group(unit.layer)) continue;
-            const auto cells = map_.footprint_cells_side(other.unit.position, unit_side(other.unit));
-            occupied.insert(occupied.end(), cells.begin(), cells.end());
-        }
         const auto graph = measured(state, tick_, options_.profile_timeline, "RtsMap::graph", [&] {
-            return map_.graph(unit.layer, unit.radius, occupied, unit_side(unit));
+            return movement_graph(state);
         });
         if (state.path.empty() && state.next_waypoint < state.waypoints.size()) {
             if (segment_spent) continue;
@@ -512,8 +631,18 @@ void Squad::step() {
             if (!clear) continue;
             unit.position = state.path.front();
             state.path.erase(state.path.begin());
+            moved = true;
         }
     }
+    if (options_.incremental_hierarchy && !segment_spent) prefetch_segment();
+    if (options_.shared_unit_occupancy) {
+        if (moved) idle_steps_ = 0;
+        else if (idle_steps_ < 4 && ++idle_steps_ == 4) recover_formation();
+    }
+}
+
+void Squad::clear_profile_timeline() noexcept {
+    for (auto& state : units_) state.profile_timeline.clear();
 }
 
 } // namespace pathlab

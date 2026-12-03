@@ -204,7 +204,9 @@ struct UnitState {
     std::size_t next_waypoint = 0;
     struct Profile { std::uint64_t calls = 0, elapsed_ns = 0; };
     std::map<std::string, Profile> performance;
-    struct ProfileSample { std::uint64_t tick; Profile total; };
+    struct ProfileCall { std::size_t api; Profile total; };
+    struct ProfileSample { std::uint64_t tick; Profile total; std::vector<ProfileCall> calls; };
+    std::vector<std::string> profile_apis;
     std::vector<ProfileSample> profile_timeline;
 };
 
@@ -218,17 +220,22 @@ public:
     bool set_unit_footprint(std::int32_t id, int side);
     std::uint64_t tick() const noexcept { return tick_; }
     const std::vector<UnitState>& units() const noexcept { return units_; }
+    void clear_profile_timeline() noexcept;
 
 private:
     const RtsMap& map_;
     std::vector<UnitState> units_;
     RtsOptions options_;
     std::size_t occupancy_group(Layer layer) const noexcept;
+    std::unique_ptr<Graph> movement_graph(const UnitState& state) const;
     void plan(const std::vector<std::int32_t>& selected_ids);
     void refine(UnitState& state, const Graph& graph);
+    void prefetch_segment();
+    void recover_formation();
     std::map<std::pair<Layer, int>, std::unique_ptr<Hierarchy>> indexes_;
     std::uint64_t index_revision_ = 0;
     std::uint64_t tick_ = 0, command_revision_ = 0;
+    unsigned idle_steps_ = 0;
 };
 
 } // namespace pathlab

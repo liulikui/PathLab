@@ -239,6 +239,34 @@ void incremental_test() {
     }
 }
 
+void segment_prefetch_test() {
+    RtsMap map(128, 16);
+    RtsOptions options;
+    options.algorithm = RtsAlgorithm::mma;
+    options.incremental_hierarchy = true;
+    options.profile_timeline = true;
+    Squad group(map, {{1, {3, 7}}}, options);
+    group.command({123, 7});
+    require(group.units().front().path.empty(), "Move eagerly refined the entire route");
+    bool prefetched = false;
+    for (int i = 0; i < 140; ++i) {
+        group.step();
+        const auto& unit = group.units().front();
+        if (!unit.profile_timeline.empty() && unit.profile_timeline.back().tick == group.tick()) {
+            std::uint64_t segments = 0;
+            for (const auto& call : unit.profile_timeline.back().calls) {
+                const auto& name = unit.profile_apis.at(call.api);
+                if (name == "Hierarchy::prefetch") prefetched = true;
+                if (name == "Hierarchy::prefetch" || name == "Hierarchy::refine") segments += call.total.calls;
+            }
+            require(segments <= 1, "Prefetch exceeded the per-tick segment budget");
+        }
+        group.clear_profile_timeline();
+    }
+    require(prefetched, "MMA did not prefetch a segment");
+    require(group.units().front().unit.position.x == 123, "Prefetch unit did not arrive");
+}
+
 void mixed_formation_test() {
     RtsMap map(32, 32);
     RtsOptions options;
@@ -285,11 +313,55 @@ void mixed_formation_test() {
         }
         require(!state.profile_timeline.empty() && state.profile_timeline.front().tick == 0, "Missing command sample");
         std::uint64_t sampled_calls = 0, sampled_elapsed = 0;
+        std::map<std::string, UnitState::Profile> sampled_apis;
         for (const auto& sample : state.profile_timeline) {
             sampled_calls += sample.total.calls;
             sampled_elapsed += sample.total.elapsed_ns;
+            for (const auto& call : sample.calls) {
+                auto& sum = sampled_apis[state.profile_apis.at(call.api)];
+                sum.calls += call.total.calls;
+                sum.elapsed_ns += call.total.elapsed_ns;
+            }
         }
         require(sampled_calls == total_calls && sampled_elapsed == total_elapsed, "Profile timeline totals differ");
+        require(sampled_apis.size() == state.performance.size(), "Profile timeline API missing");
+        for (const auto& [name, profile] : state.performance) {
+            const auto& sampled = sampled_apis.at(name);
+            require(sampled.calls == profile.calls && sampled.elapsed_ns == profile.elapsed_ns,
+                    "Per-frame API breakdown differs from totals");
+        }
+    }
+}
+
+void wide_formation_recovery_test() {
+    RtsMap map(32, 32);
+    const std::vector<Unit> units{{1, {4, 23}, Layer::ground, 0, 3}, {2, {4, 20}, Layer::ground, 0, 3},
+        {3, {1, 23}, Layer::ground, 0, 3}, {4, {7, 23}, Layer::air, 0, 3},
+        {5, {4, 26}, Layer::air, 0, 3}};
+    for (const auto algorithm : {RtsAlgorithm::astar, RtsAlgorithm::hpa, RtsAlgorithm::mma}) {
+        RtsOptions options;
+        options.algorithm = algorithm;
+        options.shared_unit_occupancy = true;
+        options.incremental_hierarchy = true;
+        for (const auto target : {Point{29, 29}, Point{4, 4}, Point{10, 15}}) {
+            Squad group(map, units, options);
+            group.command(target);
+            for (int tick = 0; tick < 180; ++tick) {
+                group.step();
+                std::set<Cell> occupied;
+                for (const auto& state : group.units()) {
+                    for (auto cell : map.footprint_cells_side(state.unit.position, 3)) {
+                        require(occupied.insert(cell).second, "Recovery overlapped wide units");
+                    }
+                }
+            }
+            for (const auto& state : group.units()) {
+                const auto cell = map.grid().id(state.unit.position);
+                require(state.goal && cell == map.grid().id(*state.goal), "Wide formation stalled");
+                require(map.grid().estimate(cell, map.grid().id(target)) <= 110,
+                        "Wide formation recovered too far from the rally point");
+            }
+        }
     }
 }
 
@@ -369,7 +441,9 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         collision_tests();
         group_move_test();
         mixed_formation_test();
+        wide_formation_recovery_test();
         incremental_test();
+        segment_prefetch_test();
         rts_tests();
         large_grid(full, output);
         output << "PathLab C++ tests passed\n";

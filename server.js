@@ -3,7 +3,8 @@ import { createReadStream, existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const assets = new Map([['html', 'text/html'], ['css', 'text/css'], ['js', 'text/javascript']]);
@@ -18,6 +19,8 @@ const labTasks = new Set(['c-example', 'cpp-example', 'tests', 'full']);
 const exampleSources = new Set(['/examples/integrate.c', '/examples/integrate.cpp']);
 let activeWorkers = 0;
 let labRunning = false;
+let nextLive = 0;
+const liveSessions = new Map();
 
 function isLocalPost(req) {
   return req.method === 'POST' && req.headers['x-pathlab'] === '1' &&
@@ -81,10 +84,72 @@ async function native(req, res) {
   child.stdin.end(input);
 }
 
+async function liveRts(req, res, pathname) {
+  const send = (status, payload) => res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+    .end(JSON.stringify(payload));
+  if (!isLocalPost(req)) return send(403, { error: '仅接受当前本地会话的请求。' });
+  const [, , , verb, token] = pathname.split('/');
+  const id = verb === 'start' ? ++nextLive : Number(token);
+  const close = (key, live) => {
+    liveSessions.delete(key);
+    live?.child.kill();
+  };
+  if (verb === 'close') {
+    close(id, liveSessions.get(id));
+    return send(200, {});
+  }
+  if (verb !== 'start' && verb !== 'step') return send(404, { error: '未知 RTS 接口' });
+  if (!worker) return send(503, { error: '请先构建 pathlab_demo' });
+  const parts = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > (verb === 'start' ? 17 * 1024 * 1024 : 512 * 1024)) return send(413, { error: 'RTS 请求过大' });
+    parts.push(chunk);
+  }
+  let live = liveSessions.get(id);
+  if (verb === 'start') {
+    for (const [key, session] of liveSessions) {
+      if (!session.busy && Date.now() - session.used > 30 * 60 * 1000) close(key, session);
+    }
+    if (liveSessions.size >= 4) return send(503, { error: 'RTS 会话数已达上限' });
+    const child = spawn(worker, ['--rts-session'], { windowsHide: true });
+    child.stdin.on('error', () => {});
+    child.stderr.resume();
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    live = { child, lines };
+    liveSessions.set(id, live);
+    child.once('error', () => close(id, live));
+    child.once('exit', () => liveSessions.delete(id));
+  }
+  if (!live) return send(404, { error: 'RTS 会话已关闭' });
+  if (live.busy) return send(409, { error: 'RTS 帧还在计算中' });
+  live.busy = true;
+  live.used = Date.now();
+  const timeout = setTimeout(() => close(id, live), 120000);
+  try {
+    live.child.stdin.write(Buffer.concat([Buffer.from(size + '\n'), ...parts]));
+    const { value, done } = await live.lines.next();
+    if (done) throw Error('RTS worker stopped');
+    const packet = JSON.parse(value);
+    return send(200, verb === 'start' ? { id, packet } : packet);
+  } catch {
+    close(id, live);
+    return send(422, { error: 'RTS 实时模拟失败' });
+  } finally {
+    clearTimeout(timeout);
+    live.busy = false;
+  }
+}
+
 createServer(async (req, res) => {
   const pathname = (req.url ?? '/').split('?')[0];
   if (pathname === '/api/native') {
     try { await native(req, res); } catch { res.destroy(); }
+    return;
+  }
+  if (pathname.startsWith('/api/rts/')) {
+    try { await liveRts(req, res, pathname); } catch { res.destroy(); }
     return;
   }
   if (pathname === '/api/session') {

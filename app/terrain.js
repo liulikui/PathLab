@@ -19,7 +19,7 @@ export function makeTerrain(mode, example) {
       } else if (rts) {
         if (x >= 17 && y <= 11) rts.setTile(p, { height: 1, ramp: y >= 10 && x >= 23 && x <= 28 });
         if (x >= 9 && x <= 12 && y >= 4 && y <= 12 || x >= 7 && x <= 10 && y >= 17 ||
-            x >= 16 && x <= 19 && y >= 15) rts.setTile(p, { ground: true });
+            x >= 16 && x <= 19 && y >= 15) rts.setTile(p, { ground: true, air: true });
         if (x >= 20 && x <= 23 && y >= 5 && y <= 8) rts.setTile(p, { air: true });
         if (x === 24 && p.y === 21) {
           buildings.add(id);
