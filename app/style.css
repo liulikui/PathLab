@@ -66,6 +66,9 @@ h2 { margin: 0 0 12px; font-size: 13px; }
 }
 .seed-field { display: grid; gap: 5px; margin: 0 0 6px; color: var(--muted); font-size: 11px; }
 #minimap { position: static; display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; background: #0d151a; cursor: crosshair; }
+.sync-address { margin-top: 10px; }
+#sync-tools button { min-height: 30px; padding-inline: 7px; font-size: 12px; }
+#sync-info, #sync-state { overflow-wrap: anywhere; white-space: pre-line; }
 .size-fields input:invalid, .parameter-fields input:invalid { border-color: #e6857e; }
 select { padding: 4px 8px; font-size: 12px; max-width: 100%; }
 .stage { overflow: hidden; display: flex; flex-direction: column; align-self: start; }

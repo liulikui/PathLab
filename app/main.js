@@ -4,6 +4,8 @@ import { TileMap } from './map-model.js';
 import { makeMinimap } from './minimap.js';
 import { colors, makeRenderer } from './render.js';
 import { makeSequencer } from './sequencer.js';
+import { parseEndpoint, openRoom, joinRoom, roomMap, roomStatus, startRoom, leaveRoom, submitFrame,
+  unpackActions, decodeRoomMap } from './lockstep.js';
 import { buildingOccupies, canPlaceUnit, coveredCells, footprintBounds } from './occupancy.js';
 import './lab.js';
 
@@ -52,6 +54,8 @@ let run = null;
 let frame = 0;
 let timer = null;
 let rtsPlayback = null;
+let network = null;
+let networkConnecting = false;
 let rtsHistory = false;
 const rtsHistoryLimit = 600;
 let hover = null;
@@ -141,6 +145,7 @@ function refreshControls() {
   $('dimensions').textContent = [grid.width, grid.height, ...(grid.depth > 1 ? [grid.depth] : [])].join(' × ');
   $('layer-tools').hidden = grid.depth === 1;
   $('rts-tools').hidden = !rts;
+  $('sync-tools').hidden = !rts;
   $('push-scenario-hint').hidden = !terrain.pushDemo || $('movement-rule').value !== '1';
   $('placement-settings').hidden = !rts || (!manual && brush !== 'place');
   $('select-unit').setAttribute('aria-pressed', String(brush === 'select'));
@@ -164,7 +169,7 @@ function refreshControls() {
     invalidate();
     refreshControls();
   });
-  buttons($('brushes'), manual ? manualBrushes : rts ? rtsBrushes : baseBrushes, brush, id => {
+  buttons($('brushes'), rts ? (manual || network ? manualBrushes : rtsBrushes) : baseBrushes, brush, id => {
     brush = id;
     refreshControls();
     draw();
@@ -221,6 +226,7 @@ function resetMarks() {
 }
 
 function invalidate() {
+  if (network) endNetwork('已离开联机房间');
   pause();
   closeNativeRts(run?.session);
   generation++;
@@ -380,7 +386,7 @@ function updateUnitControls(squad) {
   $('unit-performance').hidden = !rts;
   $('collision-side').disabled = rts && working;
   $('footprint-unit').disabled = rts && working;
-  $('movement-rule').disabled = rts && working;
+  $('movement-rule').disabled = rts && (working || Boolean(network && !network.host));
   if (!rts) return;
   const field = $('footprint-unit');
   const units = squad?.units ?? [];
@@ -401,7 +407,7 @@ function draw() {
   drawFrame = requestAnimationFrame(now => {
     drawFrame = null;
     if (rtsPlayback) {
-      if (run.active && !run.pending && lastFrame() - frame < 2 && !working) void liveStep(run);
+      if (!network && run.active && !run.pending && lastFrame() - frame < 2 && !working) void liveStep(run);
       const elapsed = Math.max(0, Math.min(.1, (now - rtsPlayback.lastTime) / 1000));
       rtsPlayback.lastTime = now;
       rtsPlayback.cursor = Math.min(lastFrame(), rtsPlayback.cursor + elapsed * rtsPlayback.rate);
@@ -455,6 +461,7 @@ function paintView() {
     flow: result?.field?.next,
     path: result && frame === run.events.length ? result.path : emptyPath,
     squad: visibleSquad, placement,
+    networkOwners: network?.started ? { players: network.players, local: network.id } : null,
   });
   if (mode !== '3d') minimap.draw(terrain.grid, renderer.bounds(), terrain.start, goal, squad, terrain.rts, buildings);
   const coordinates = hover ? ['X ' + hover.x, 'Y ' + hover.y, ...(mode === '3d' ? ['Z ' + hover.z] : [])].join('  ') : '—';
@@ -551,7 +558,7 @@ function visualSquad(squad = currentSquad()) {
   }) };
 }
 
-async function loadRun(scenario, at = 0) {
+async function loadRun(scenario, at = 0, bytes) {
   const requestId = ++generation;
   closeNativeRts(run?.session);
   if (scenario) run = null;
@@ -560,7 +567,7 @@ async function loadRun(scenario, at = 0) {
   update();
   try {
     if (scenario) {
-      const { id, packet } = await startNativeRts(scenario);
+      const { id, packet } = await startNativeRts(scenario, bytes);
       if (requestId !== generation) {
         closeNativeRts(id);
         return false;
@@ -678,6 +685,10 @@ function scenarioAtPlayhead() {
 
 async function issueRts(actions) {
   if (working) return;
+  if (network) {
+    queueNetworkActions(actions);
+    return;
+  }
   const newSession = !run?.session || (rtsHistory && frame < lastFrame());
   // The command is applied at the native frontier. Buffered frames already
   // describe the safe motion from the interpolated pose to that boundary.
@@ -696,17 +707,7 @@ async function issueRts(actions) {
     if (run !== live) return;
     const packet = await stepNativeRts(live.session, 1, actions);
     if (run !== live) return;
-    const tick = packet.frames[0].tick;
-    const scenario = live.scenario;
-    for (const [i, action] of actions.entries()) {
-      if (packet.rejected.includes(i)) continue;
-      if (action.type === 0) scenario.moves.push({ tick, target: action.target });
-      else if (action.type === 1) scenario.edits.push({ tick, id: action.id, enabled: Boolean(action.value) });
-      else if (action.type === 2) scenario.changes.push({ tick, id: action.id, value: action.value });
-      else if (action.type === 4) scenario.movement = action.value;
-    }
-    terrain.buildings = buildingsAt(scenario, Infinity);
-    replayView = null;
+    recordActions(live, packet, actions);
     if (!preservePlayback) frame = lastFrame();
     appendLivePacket(live, packet);
     rtsHistory = false;
@@ -722,6 +723,22 @@ async function issueRts(actions) {
         update();
       }
     }
+  }
+}
+
+function recordActions(live, packet, actions) {
+  const tick = packet.frames[0].tick;
+  const scenario = live.scenario;
+  for (const [i, action] of actions.entries()) {
+    if (packet.rejected.includes(i)) continue;
+    if (action.type === 0) scenario.moves.push({ tick, target: action.target });
+    else if (action.type === 1) scenario.edits.push({ tick, id: action.id, enabled: Boolean(action.value) });
+    else if (action.type === 2) scenario.changes.push({ tick, id: action.id, value: action.value });
+    else if (action.type === 4) scenario.movement = action.value;
+  }
+  if (actions.length) {
+    terrain.buildings = buildingsAt(scenario, Infinity);
+    replayView = null;
   }
 }
 
@@ -745,16 +762,16 @@ function advance(amount) {
   frame = Math.min(frame + amount, lastFrame());
   if (frame === lastFrame()) {
     rtsHistory = false;
-    if (!run?.active && !working) pause();
+    if (!run?.active && !working && !network?.started) pause();
   }
   update();
 }
 
 function play() {
   const rate = Number($('speed').value);
-  if (mode === 'rts' && (frame < lastFrame() || run?.active)) {
+  if (mode === 'rts' && (frame < lastFrame() || run?.active || network?.started)) {
     const rates = { 30: 2, 150: 8, 600: 18, 2400: 36 };
-    rtsPlayback = { lastTime: performance.now(), rate: rates[rate], cursor: frame };
+    rtsPlayback = { lastTime: performance.now(), rate: network ? 10 : rates[rate], cursor: frame };
   } else if (mode !== 'rts') {
     timer = setInterval(() => advance(rate / 30), 1000 / 30);
   }
@@ -787,8 +804,159 @@ async function editBuilding(id, p) {
 
 async function moveSelected(target) {
   if (working || !selected.size) return;
-  const mask = [...selected].reduce((bits, id) => bits | (1 << (id - 1)), 0);
+  const mask = [...selected].filter(id => !network?.started || ownsNetworkUnit(network, id))
+    .reduce((bits, id) => bits | (1 << (id - 1)), 0);
+  if (!mask) {
+    $('sync-state').textContent = '请选择本机可控制的单位';
+    return;
+  }
   await issueRts([{ type: 0, target, mask }]);
+}
+
+function ownsNetworkUnit(peer, id) {
+  return peer.players[(id - 1) % peer.players.length] === peer.id;
+}
+
+function lockNetworkControls() {
+  const locked = Boolean(network || networkConnecting);
+  for (const id of ['algorithms', 'map-size', 'rts-size', 'random-map', 'preset', 'clear',
+    'unit-type', 'place-unit', 'remove-unit', 'push-scenario', 'hierarchy-settings']) $(id).inert = locked;
+  $('sync-host').disabled = locked;
+  $('sync-join').disabled = locked;
+  for (const id of ['sync-port', 'sync-address', 'sync-code']) $(id).disabled = locked;
+  $('sync-leave').hidden = !network;
+  $('sync-start').hidden = !network?.host || network.started;
+  $('sync-start').disabled = (network?.players.length ?? 0) < 2;
+  $('sync-follow').hidden = !network?.started;
+}
+
+function renderNetworkStatus(peer) {
+  $('sync-info').textContent = (peer.host ? '房主 · ' + (peer.addresses?.length ? peer.addresses.join(' / ') : '本机 IPv4') :
+    '客户端 ' + peer.id + ' · ' + peer.ip) + ' : ' + peer.port + '\n房间码 ' + peer.code +
+    ' · ' + peer.players.length + ' 名玩家' +
+    (peer.started ? '\n可控单位 ' + run.scenario.units.filter(unit => ownsNetworkUnit(peer, unit.id)).map(unit => unit.id).join('、') : '');
+  $('sync-state').textContent = peer.started ?
+    (peer.verified === null ? '等待首帧校验' : '已同步至帧 ' + peer.verified + '\n哈希 ' + peer.verifiedHash) :
+    '大厅就绪，等待房主开始';
+  lockNetworkControls();
+}
+
+function endNetwork(message) {
+  const peer = network;
+  if (!peer) return;
+  network = null;
+  clearTimeout(peer.timer);
+  void leaveRoom(peer);
+  pause();
+  if (run?.session) {
+    closeNativeRts(run.session);
+    run.session = null;
+    run.active = false;
+  }
+  $('sync-info').textContent = '';
+  $('sync-state').textContent = message;
+  lockNetworkControls();
+}
+
+function queueNetworkActions(actions) {
+  const peer = network;
+  if (!peer.started) {
+    $('sync-state').textContent = '请等待房主开始同步';
+    return;
+  }
+  for (const action of actions) {
+    if ((action.type === 3 && !ownsNetworkUnit(peer, action.id)) || (action.type === 4 && !peer.host)) {
+      $('sync-state').textContent = '只能调整本机单位，移动规则由房主设置';
+      continue;
+    }
+    peer.queue.push(action);
+  }
+}
+
+async function pollNetwork(peer) {
+  if (network !== peer) return;
+  try {
+    if (!peer.started) {
+      const status = await roomStatus(peer);
+      if (network !== peer) return;
+      peer.players = status.players;
+      peer.started = status.started;
+      renderNetworkStatus(peer);
+      if (peer.started) play();
+    } else {
+      peer.pending ??= peer.queue.splice(0, 256);
+      const batch = await submitFrame(peer, peer.frame, peer.hash, peer.pending);
+      if (network !== peer) return;
+      if (batch.frame !== undefined) {
+        if (batch.frame !== peer.frame || batch.hash !== peer.hash) throw Error('帧号或状态哈希不一致，同步已停止');
+        const actions = unpackActions(batch.actions);
+        const packet = await stepNativeRts(run.session, 1, actions, true);
+        if (network !== peer) return;
+        if (packet.frames.at(-1)?.tick !== peer.frame + 1 || !packet.hash) throw Error('本机模拟帧号异常');
+        recordActions(run, packet, actions);
+        appendLivePacket(run, packet);
+        $('movement-rule').value = String(run.scenario.movement);
+        peer.verified = batch.verified;
+        peer.verifiedHash = batch.hash;
+        peer.hash = packet.hash;
+        peer.frame++;
+        peer.pending = null;
+        renderNetworkStatus(peer);
+        update();
+      }
+    }
+    peer.timer = setTimeout(() => void pollNetwork(peer), peer.started ? 25 : 350);
+  } catch (error) {
+    if (network !== peer) return;
+    endNetwork(error.message);
+    refreshControls();
+    update();
+  }
+}
+
+async function connectNetwork(host) {
+  if (network || networkConnecting) return;
+  const originalGeneration = generation;
+  networkConnecting = true;
+  lockNetworkControls();
+  $('sync-state').textContent = '正在建立联机房间…';
+  let peer;
+  try {
+    const port = Number($('sync-port').value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('端口应在 1–65535 之间');
+    if (host) {
+      const scenario = run?.scenario ? scenarioAtPlayhead() : preview ?? makeScenario();
+      if (scenario.units.length < 2) throw Error('开服至少需要两个单位');
+      peer = await openRoom(port, scenario);
+    } else {
+      const code = $('sync-code').value.trim();
+      if (!/^\d{8}$/.test(code)) throw Error('请输入 8 位房间码');
+      peer = await joinRoom(parseEndpoint($('sync-address').value, port), code);
+    }
+    const bytes = await roomMap(peer);
+    const layout = decodeRoomMap(bytes);
+    if (mode !== 'rts' || generation !== originalGeneration) throw Error('联机操作已取消');
+    worlds.set('rts', layout.terrain);
+    rtsAlgorithm = layout.scenario.algorithm;
+    if (preferences[rtsAlgorithm]) Object.assign(preferences[rtsAlgorithm], layout.scenario.settings);
+    $('unit-type').value = 'manual';
+    $('movement-rule').value = String(layout.scenario.movement);
+    switchWorld('rts');
+    network = Object.assign(peer, { frame: 0, queue: [], players: [], verified: null, started: false });
+    if (!await loadRun(layout.scenario, 0, bytes) || network !== peer) {
+      throw Error(failure || '本机联机模拟初始化失败');
+    }
+    peer.hash = run.hash;
+    refreshControls();
+    void pollNetwork(peer);
+  } catch (error) {
+    if (peer === network) endNetwork(error.message);
+    else if (peer) void leaveRoom(peer);
+    $('sync-state').textContent = error.message;
+  } finally {
+    networkConnecting = false;
+    lockNetworkControls();
+  }
 }
 
 const tileFlags = tile => (tile.height ? 1 : 0) | (tile.ramp ? 2 : 0) | (tile.ground ? 4 : 0) | (tile.air ? 8 : 0);
@@ -1119,6 +1287,27 @@ $('movement-rule').onchange = async event => {
   if (run?.scenario) $('movement-rule').value = String(run.scenario.movement);
   refreshControls();
 };
+$('sync-host').onclick = () => void connectNetwork(true);
+$('sync-join').onclick = () => void connectNetwork(false);
+$('sync-start').onclick = async () => {
+  if (!network?.host) return;
+  try {
+    await startRoom(network);
+  } catch (error) {
+    $('sync-state').textContent = error.message;
+  }
+};
+$('sync-leave').onclick = () => {
+  endNetwork('已离开联机房间');
+  invalidate();
+  refreshControls();
+};
+$('sync-follow').onclick = () => {
+  pause();
+  frame = Math.max(0, lastFrame() - 1);
+  rtsHistory = false;
+  play();
+};
 $('push-scenario').onclick = () => {
   const world = makeTerrain('rts', false);
   for (const y of [13, 19]) {
@@ -1155,6 +1344,12 @@ $('show-footprint').onchange = draw;
 $('show-motion-lines').onchange = draw;
 $('collision-side').onchange = event => {
   const id = Number($('footprint-unit').value);
+  if (mode === 'rts' && network) {
+    if (id) queueNetworkActions([{ type: 3, id, value: Number(event.target.value) }]);
+    else $('sync-state').textContent = '请选择本机单位，再修改碰撞体积';
+    updateUnitControls(currentSquad());
+    return;
+  }
   if (mode === 'rts' && id) {
     const side = Number(event.target.value);
     if ($('unit-type').value === 'manual' && !run?.scenario?.moves.length) editManualRoster(null, { id, side });
@@ -1256,7 +1451,7 @@ $('pan-map').onclick = () => {
 $('run').onclick = async () => {
   if (timer || rtsPlayback) { pause(); update(); return; }
   if ((!run || failure) && !await prepare()) return;
-  if (frame === lastFrame() && !run?.active) {
+  if (frame === lastFrame() && !run?.active && !network) {
     frame = 0;
     rtsHistory = mode === 'rts' && lastFrame() > 0;
   }
@@ -1266,13 +1461,17 @@ $('next').onclick = async () => {
   pause();
   if (!run && !await prepare()) return;
   const live = run;
-  if (frame === lastFrame() && live.active && !await liveStep(live)) return;
+  if (!network && frame === lastFrame() && live.active && !await liveStep(live)) return;
   if (run === live) advance(1);
 };
 $('reset').onclick = () => { pause(); frame = 0; rtsHistory = true; update(); };
 $('timeline').oninput = event => { pause(); frame = Number(event.target.value); rtsHistory = frame < lastFrame(); update(); };
 $('speed').onchange = () => { if (timer || rtsPlayback) { pause(); play(); } };
-window.addEventListener('pagehide', event => { if (!event.persisted) closeNativeRts(run?.session); });
+window.addEventListener('pagehide', event => {
+  if (event.persisted) return;
+  if (network) void leaveRoom(network);
+  closeNativeRts(run?.session);
+});
 
 switchWorld('2d');
 void loadRun(null, Infinity);

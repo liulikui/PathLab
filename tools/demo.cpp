@@ -414,6 +414,10 @@ struct RtsSession::State {
     Squad squad;
     unsigned idle = 0;
 
+    std::uint64_t hash() const noexcept {
+        return squad.state_hash() ^ (std::uint64_t(idle) * 0x9e3779b97f4a7c15ULL);
+    }
+
     bool active() const {
         if (idle >= 16) return false;
         const auto& grid = map->grid();
@@ -434,12 +438,16 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     state_ = std::make_unique<State>(std::move(setup));
     output << "{\"frames\":[";
     io.json_frame(state_->squad);
-    output << "],\"performance\":[],\"active\":false,\"rejected\":[]}";
+    output << "],\"performance\":[],\"active\":false,\"rejected\":[],\"hash\":\"" << state_->hash() << "\"}";
 }
 
 RtsSession::~RtsSession() = default;
 
-void RtsSession::advance(std::istream& input, std::ostream& output) {
+int RtsSession::width() const noexcept { return state_->map->grid().width(); }
+int RtsSession::height() const noexcept { return state_->map->grid().height(); }
+int RtsSession::unit_count() const noexcept { return static_cast<int>(state_->squad.units().size()); }
+
+void RtsSession::advance(std::istream& input, std::ostream& output, bool lockstep) {
     Demo io(input, output);
     auto& [map, squad, idle] = *state_;
     const auto& grid = map->grid();
@@ -484,14 +492,14 @@ void RtsSession::advance(std::istream& input, std::ostream& output) {
     if (actions.size() > rejected.size()) idle = 0;
     output << "{\"frames\":[";
     io.json_frame(squad);
-    for (int i = 0; i < steps && state_->active(); ++i) {
+    for (int i = 0; i < steps && (lockstep || state_->active()); ++i) {
         std::array<Cell, 16> before{};
         for (const auto& state : squad.units()) before[state.unit.id - 1] = grid.id(state.unit.position);
         squad.step();
         const auto moved = std::any_of(squad.units().begin(), squad.units().end(), [&](const auto& state) {
             return before[state.unit.id - 1] != grid.id(state.unit.position);
         });
-        idle = moved ? 0 : idle + 1;
+        idle = moved ? 0 : std::min(16u, idle + 1);
         output << ',';
         io.json_frame(squad);
     }
@@ -499,6 +507,7 @@ void RtsSession::advance(std::istream& input, std::ostream& output) {
     for (std::size_t i = 0; i < rejected.size(); ++i) output << (i ? "," : "") << rejected[i];
     output << "],\"performance\":";
     io.json_performance(squad);
+    if (lockstep) output << ",\"hash\":\"" << state_->hash() << "\"";
     output << '}';
     squad.clear_profile_timeline();
 }

@@ -23,7 +23,7 @@ export function searchNative({ grid, start, goal }, algorithm, settings) {
     ...xyz(start), ...xyz(goal), blocked.length, ...blocked]);
 }
 
-export function startNativeRts({ grid, goal, rts, buildings, units, algorithm, movement, settings }) {
+export function encodeRtsScenario({ grid, goal, rts, buildings, units, algorithm, movement, settings }) {
   const header = [grid.width, grid.height, ...xyz(goal)].join(' ');
   const tail = [
     buildings.length, ...buildings, units.length,
@@ -31,12 +31,18 @@ export function startNativeRts({ grid, goal, rts, buildings, units, algorithm, m
     algorithmIds.indexOf(algorithm), settings.sector, settings.portals, settings.wide, settings.stride,
     settings.representative, settings.crossing, settings.budget, settings.trace, movement,
   ].join(' ');
-  return request(new Blob([header, ' ', rts.flags, ' ', tail], { type: 'application/octet-stream' }), '/api/rts/start');
+  return new Blob([header, ' ', rts.flags, ' ', tail], { type: 'application/octet-stream' });
 }
 
-export function stepNativeRts(session, steps, actions = []) {
+export function startNativeRts(scenario, bytes) {
+  return request(bytes ? new Blob([bytes], { type: 'application/octet-stream' }) :
+    encodeRtsScenario(scenario), '/api/rts/start');
+}
+
+export function stepNativeRts(session, steps, actions = [], lockstep = false) {
   return request([steps, actions.length, ...actions.flatMap(action => action.type === 0 ?
-    [0, ...xyz(action.target), action.mask] : [action.type, action.id, action.value])], '/api/rts/step/' + session);
+    [0, ...xyz(action.target), action.mask] : [action.type, action.id, action.value])],
+    '/api/rts/' + (lockstep ? 'sync/' : 'step/') + session);
 }
 
 export function closeNativeRts(session) {

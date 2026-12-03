@@ -10,6 +10,23 @@
 namespace pathlab {
 namespace {
 
+std::uint64_t mix(std::uint64_t n) noexcept {
+    n = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    n = (n ^ (n >> 27)) * 0x94d049bb133111ebULL;
+    return n ^ (n >> 31);
+}
+
+std::uint64_t tile_hash(Cell id, Tile tile) noexcept {
+    const auto bits = static_cast<unsigned>(tile.height) | (unsigned(tile.ramp) << 8) |
+        (unsigned(tile.ground) << 9) | (unsigned(tile.air) << 10);
+    return bits ? mix((std::uint64_t(id) << 11) | bits) : 0;
+}
+
+struct StateHash {
+    std::uint64_t value = 0xcbf29ce484222325ULL;
+    void add(std::uint64_t n) noexcept { value = (value ^ mix(n)) * 0x100000001b3ULL; }
+};
+
 void check_profile(Layer layer, int radius) {
     if ((layer != Layer::ground && layer != Layer::air) || radius < 0 || radius > 8) {
         throw std::invalid_argument("Invalid movement layer or radius (0-8)");
@@ -207,12 +224,25 @@ Tile RtsMap::tile(Point p) const { return tiles_->at(grid_.id(p)); }
 
 void RtsMap::set_tile(Point p, Tile value) {
     const auto id = grid_.id(p);
-    const bool was_elevated = tiles_->at(id).height != 0;
+    const auto old = tiles_->at(id);
+    const bool was_elevated = old.height != 0;
     if (!tiles_.unique()) tiles_ = std::make_shared<std::vector<Tile>>(*tiles_);
     (*tiles_)[id] = value;
+    tile_hash_ ^= tile_hash(id, old) ^ tile_hash(id, value);
     if (was_elevated && !value.height) --elevated_cells_;
     if (!was_elevated && value.height) ++elevated_cells_;
     ++revision_;
+}
+
+std::uint64_t RtsMap::state_hash() const noexcept {
+    StateHash hash;
+    hash.add(grid_.width()); hash.add(grid_.height()); hash.add(revision_); hash.add(tile_hash_);
+    for (const auto& [key, footprint] : footprints_) {
+        hash.add(key); hash.add(footprint.ground); hash.add(footprint.air);
+        hash.add(footprint.cells.size());
+        for (Cell id : footprint.cells) hash.add(id);
+    }
+    return hash.value;
 }
 
 void RtsMap::set_footprint(std::int32_t key, const std::vector<Point>& cells, bool ground, bool air) {
@@ -761,6 +791,32 @@ void Squad::step() {
 
 void Squad::clear_profile_timeline() noexcept {
     for (auto& state : units_) state.profile_timeline.clear();
+}
+
+std::uint64_t Squad::state_hash() const noexcept {
+    StateHash hash;
+    hash.add(map_.state_hash()); hash.add(tick_); hash.add(command_revision_);
+    hash.add(idle_steps_); hash.add(static_cast<unsigned>(options_.algorithm));
+    hash.add(static_cast<unsigned>(options_.movement)); hash.add(options_.max_expanded);
+    hash.add(options_.incremental_hierarchy); hash.add(options_.shared_unit_occupancy);
+    const auto& h = options_.hierarchy;
+    hash.add(h.sector_size); hash.add(static_cast<unsigned>(h.hpa_portals)); hash.add(h.hpa_wide_entrance);
+    hash.add(h.hpa_portal_stride); hash.add(static_cast<unsigned>(h.mma_representative)); hash.add(static_cast<unsigned>(h.mma_crossing));
+    const auto cell = [&](Point p) { return map_.grid().id(p); };
+    for (const auto& state : units_) {
+        const auto& unit = state.unit;
+        hash.add(unit.id); hash.add(cell(unit.position)); hash.add(static_cast<unsigned>(unit.layer));
+        hash.add(unit.radius); hash.add(unit.footprint_side);
+        hash.add(state.goal ? cell(*state.goal) : no_cell);
+        hash.add(state.target ? cell(*state.target) : no_cell);
+        hash.add(state.next_waypoint); hash.add(state.segment_blocked);
+        hash.add(state.pushed_by.has_value()); hash.add(state.pushed_by.value_or(0));
+        hash.add(state.waypoints.size());
+        for (auto p : state.waypoints) hash.add(cell(p));
+        hash.add(state.path.size());
+        for (auto p : state.path) hash.add(cell(p));
+    }
+    return hash.value;
 }
 
 } // namespace pathlab

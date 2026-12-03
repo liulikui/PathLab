@@ -165,6 +165,7 @@ public:
     RtsMap(int width, int height);
     const Grid& grid() const noexcept { return grid_; }
     std::uint64_t revision() const noexcept { return revision_; }
+    std::uint64_t state_hash() const noexcept;
     Tile tile(Point point) const;
     void set_tile(Point point, Tile tile);
     void set_footprint(std::int32_t key, const std::vector<Point>& cells,
@@ -187,6 +188,7 @@ private:
     std::size_t elevated_cells_ = 0;
     std::map<std::int32_t, Footprint> footprints_;
     std::uint64_t revision_ = 0;
+    std::uint64_t tile_hash_ = 0;
 };
 
 struct Unit {
@@ -224,6 +226,8 @@ public:
     bool set_unit_footprint(std::int32_t id, int side);
     void set_movement_rule(RtsMovement movement);
     std::uint64_t tick() const noexcept { return tick_; }
+    // Hashes deterministic simulation state, excluding profiling and derived indexes.
+    std::uint64_t state_hash() const noexcept;
     const std::vector<UnitState>& units() const noexcept { return units_; }
     void clear_profile_timeline() noexcept;
 

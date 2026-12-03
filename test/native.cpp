@@ -331,6 +331,39 @@ void sc2_push_test() {
     run(3, 1, false, RtsAlgorithm::hpa, true);
 }
 
+void lockstep_hash_test() {
+    RtsMap a(32, 16), b(32, 16);
+    const std::vector<Unit> units{{1, {4, 4}, Layer::ground, 0, 2}, {2, {5, 10}}};
+    RtsOptions options;
+    options.algorithm = RtsAlgorithm::mma;
+    options.incremental_hierarchy = true;
+    options.shared_unit_occupancy = true;
+    options.movement = RtsMovement::sc2_push;
+    Squad first(a, units, options);
+    options.profile_timeline = true;
+    Squad second(b, units, options);
+    require(first.state_hash() == second.state_hash(), "Profiling changed the initial lockstep hash");
+    for (int i = 0; i < 48; ++i) {
+        if (i == 0) {
+            first.command({26, 5}, {1});
+            second.command({26, 5}, {1});
+        }
+        if (i == 5) {
+            a.set_tile({13, 5}, {0, false, true, true});
+            b.set_tile({13, 5}, {0, false, true, true});
+            first.command({21, 10}, {2});
+            second.command({21, 10}, {2});
+        }
+        first.step();
+        second.step();
+        second.clear_profile_timeline();
+        require(first.state_hash() == second.state_hash(), "Equal frame inputs produced different state hashes");
+    }
+    a.set_tile({15, 3}, {0, false, true, false});
+    b.set_tile({15, 3}, {0, false, false, true});
+    require(first.state_hash() != second.state_hash(), "Different tile states produced the same lockstep hash");
+}
+
 void mixed_formation_test() {
     RtsMap map(32, 32);
     RtsOptions options;
@@ -509,6 +542,7 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         incremental_test();
         segment_prefetch_test();
         sc2_push_test();
+        lockstep_hash_test();
         rts_tests();
         large_grid(full, output);
         output << "PathLab C++ tests passed\n";

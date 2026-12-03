@@ -61,7 +61,7 @@ export function makeRenderer(canvas) {
     return entry.tile;
   }
 
-  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, view, placement }) {
+  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, view, placement, networkOwners }) {
     const { width, height } = canvas.getBoundingClientRect();
     if (!width || !height) return;
     const ratio = Math.min(2, window.devicePixelRatio || 1);
@@ -334,6 +334,18 @@ export function makeRenderer(canvas) {
           drawOccupancy(position, unit.side, isSelected ? colors.path : color, isSelected);
         }
         dot({ x: position.x + offset, y: position.y + offset }, color, cell * (.28 + (unit.side - 1) * .06), 0);
+        if (networkOwners && cell >= 6) {
+          const owner = networkOwners.players[(unit.id - 1) % networkOwners.players.length];
+          const [x, y] = center({ x: position.x + offset, y: position.y + offset });
+          ctx.font = 'bold 11px Consolas, monospace';
+          ctx.textAlign = 'center';
+          ctx.strokeStyle = '#10181e';
+          ctx.lineWidth = 3;
+          ctx.fillStyle = owner === networkOwners.local ? '#f5d17d' : '#e5edf2';
+          ctx.strokeText(String(unit.id), x, y - cell * .53);
+          ctx.fillText(String(unit.id), x, y - cell * .53);
+          ctx.textAlign = 'start';
+        }
         if (unit.pushedBy) {
           const [x, y] = center({ x: position.x + offset, y: position.y + offset });
           ctx.beginPath();

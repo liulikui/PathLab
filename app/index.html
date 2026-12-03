@@ -120,6 +120,19 @@
         </section>
       </section>
       <aside class="panel readout">
+        <section id="sync-tools" hidden>
+          <h2>多人帧同步</h2>
+          <label class="seed-field">开服端口<input id="sync-port" type="number" min="1" max="65535" value="47880"></label>
+          <button id="sync-host" type="button">开服</button>
+          <label class="seed-field sync-address">房主 IPv4 / 端口<input id="sync-address" placeholder="192.168.1.23:47880" autocomplete="off"></label>
+          <label class="seed-field">房间码<input id="sync-code" inputmode="numeric" maxlength="8" autocomplete="off"></label>
+          <button id="sync-join" type="button">加入</button>
+          <button id="sync-start" type="button" hidden>开始同步</button>
+          <button id="sync-follow" type="button" hidden>回到实时</button>
+          <button id="sync-leave" type="button" hidden>离开</button>
+          <p id="sync-info" class="hint"></p>
+          <p id="sync-state" class="hint mono" role="status">等待开服或加入</p>
+        </section>
         <section id="minimap-section">
           <h2>小地图</h2>
           <canvas id="minimap" width="240" height="160" aria-label="小地图，点击定位主视口"></canvas>

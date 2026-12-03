@@ -1,11 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
 #include <shellapi.h>
 
 #include "desktop.h"
 #include "demo.h"
 #include "lab_tasks.h"
+#include "lockstep.h"
 #include "pathlab_ui.h"
 
 #include <atomic>
@@ -14,6 +17,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +28,7 @@ namespace {
 
 constexpr std::size_t max_header = 8192, max_body = 17 * 1024 * 1024;
 constexpr std::string_view plain = "text/plain; charset=utf-8", json = "application/json; charset=utf-8";
+constexpr std::string_view binary = "application/octet-stream";
 
 class Network {
 public:
@@ -150,7 +155,158 @@ struct Session {
     std::mutex live_mutex;
     std::map<unsigned, std::shared_ptr<Live>> live;
     unsigned next_live = 0;
+    std::mutex lan_mutex;
+    std::shared_ptr<Socket> lan_socket;
+    std::shared_ptr<LockstepRoom> room;
+    unsigned short lan_port = 0;
 };
+
+const char* sync_status(int status) {
+    switch (status) {
+        case 200: return "200 OK";
+        case 400: return "400 Bad Request";
+        case 403: return "403 Forbidden";
+        case 404: return "404 Not Found";
+        case 409: return "409 Conflict";
+        case 503: return "503 Service Unavailable";
+        default: return "502 Bad Gateway";
+    }
+}
+
+bool read_port(std::string_view value, unsigned short& port) {
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), port);
+    return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && port != 0;
+}
+
+std::string local_addresses() {
+    char name[256]{};
+    addrinfo hint{}, *list = nullptr;
+    hint.ai_family = AF_INET;
+    std::set<std::string> unique;
+    if (!gethostname(name, sizeof name) && !getaddrinfo(name, nullptr, &hint, &list)) {
+        for (auto* info = list; info; info = info->ai_next) {
+            const auto* address = reinterpret_cast<const sockaddr_in*>(info->ai_addr);
+            char ip[INET_ADDRSTRLEN]{};
+            if (InetNtopA(AF_INET, &address->sin_addr, ip, sizeof ip) && std::string_view(ip).substr(0, 4) != "127.") {
+                unique.insert(ip);
+            }
+        }
+        freeaddrinfo(list);
+    }
+    std::string result = "[";
+    for (const auto& ip : unique) {
+        if (result.size() > 1) result += ',';
+        result += '"' + ip + '"';
+    }
+    return result + ']';
+}
+
+void serve_lan(SOCKET client, const std::shared_ptr<LockstepRoom>& room) {
+    const Socket socket{client};
+    const DWORD timeout = 2000;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
+    Request request;
+    if (!read_request(client, request) || request.method != "POST" || !request.app_header ||
+        !request.origin.empty() || request.path.rfind("/sync/", 0) != 0 || request.body.size() > 16384) {
+        return respond(client, "403 Forbidden", json, "{\"error\":\"无效的联机请求\"}");
+    }
+    const auto reply = room->request(std::string_view(request.path).substr(6), request.body);
+    respond(client, sync_status(reply.status), reply.binary ? binary : json, reply.body);
+}
+
+struct HttpHandle {
+    HINTERNET id;
+    ~HttpHandle() { if (id) WinHttpCloseHandle(id); }
+};
+
+SyncReply forward_peer(std::string_view path, const std::string& body) {
+    const auto first = path.find('/');
+    const auto second = first == path.npos ? path.npos : path.find('/', first + 1);
+    if (second == path.npos || body.size() > 16384) return {400, false, "{\"error\":\"无效的联机地址或指令\"}"};
+    const std::string ip(path.substr(0, first));
+    unsigned short port;
+    const auto route = path.substr(second + 1);
+    in_addr address{};
+    if (InetPtonA(AF_INET, ip.c_str(), &address) != 1 || !read_port(path.substr(first + 1, second - first - 1), port) ||
+        (route != "join" && route != "map" && route != "start" && route != "frame" && route != "status" && route != "leave")) {
+        return {400, false, "{\"error\":\"请输入有效的 IPv4 地址和端口\"}"};
+    }
+    const SyncReply offline{502, false, "{\"error\":\"无法连接到房主，请检查 IP、端口和防火墙\"}"};
+    const HttpHandle session{WinHttpOpen(L"PathLab Lockstep", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+    if (!session.id) return offline;
+    WinHttpSetTimeouts(session.id, 2000, 2000, 2500, 3000);
+    const std::wstring host(ip.begin(), ip.end());
+    const HttpHandle connection{WinHttpConnect(session.id, host.c_str(), port, 0)};
+    if (!connection.id) return offline;
+    const std::wstring target = L"/sync/" + std::wstring(route.begin(), route.end());
+    const HttpHandle request{WinHttpOpenRequest(connection.id, L"POST", target.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0)};
+    if (!request.id) return offline;
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    WinHttpSetOption(request.id, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof disable);
+    const auto size = static_cast<DWORD>(body.size());
+    if (!WinHttpSendRequest(request.id, L"X-PathLab: 1\r\n", DWORD(-1), const_cast<char*>(body.data()),
+                            size, size, 0) || !WinHttpReceiveResponse(request.id, nullptr)) return offline;
+    DWORD status = 0, number_size = sizeof status;
+    if (!WinHttpQueryHeaders(request.id, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &number_size, WINHTTP_NO_HEADER_INDEX)) return offline;
+    SyncReply result{static_cast<int>(status), status == 200 && route == "map", {}};
+    char buffer[8192];
+    DWORD read;
+    while (WinHttpReadData(request.id, buffer, sizeof buffer, &read)) {
+        if (!read) return result;
+        if (result.body.size() + read > (result.binary ? max_body : 131072)) break;
+        result.body.append(buffer, read);
+    }
+    return offline;
+}
+
+void serve_sync(SOCKET client, Session& session, Request& request) {
+    constexpr std::string_view host_prefix = "/api/sync/host/";
+    constexpr std::string_view peer_prefix = "/api/sync/peer/";
+    const auto path = std::string_view(request.path);
+    if (path.rfind(peer_prefix, 0) == 0) {
+        const auto reply = forward_peer(path.substr(peer_prefix.size()), request.body);
+        return respond(client, sync_status(reply.status), reply.binary ? binary : json, reply.body);
+    }
+    unsigned short port;
+    if (path.rfind(host_prefix, 0) != 0 || !read_port(path.substr(host_prefix.size()), port)) {
+        return respond(client, "400 Bad Request", json, "{\"error\":\"无效的开服端口\"}");
+    }
+    try {
+        auto room = std::make_shared<LockstepRoom>(std::move(request.body));
+        {
+            std::lock_guard lock(session.lan_mutex);
+            if (session.room && !session.room->stopped()) {
+                return respond(client, "409 Conflict", json, "{\"error\":\"此程序已有联机房间\"}");
+            }
+            if (!session.lan_socket || session.lan_port != port) {
+                auto listener = std::shared_ptr<Socket>(new Socket{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)});
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_ANY);
+                addr.sin_port = htons(port);
+                const BOOL exclusive = TRUE;
+                if (listener->id == INVALID_SOCKET ||
+                    setsockopt(listener->id, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive) ||
+                    bind(listener->id, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) ||
+                    listen(listener->id, SOMAXCONN)) {
+                    return respond(client, "503 Service Unavailable", json, "{\"error\":\"无法监听该局域网端口\"}");
+                }
+                session.lan_socket = std::move(listener);
+                session.lan_port = port;
+            }
+            session.room = room;
+        }
+        auto credentials = room->host_credentials(port);
+        credentials.pop_back();
+        respond(client, "200 OK", json, credentials + ",\"addresses\":" + local_addresses() + '}');
+    } catch (const std::exception&) {
+        respond(client, "400 Bad Request", json, "{\"error\":\"无法载入联机初始场景\"}");
+    }
+}
 
 void serve_rts(SOCKET client, Session& session, const Request& request) {
     using Clock = std::chrono::steady_clock;
@@ -204,7 +360,7 @@ void serve_rts(SOCKET client, Session& session, const Request& request) {
                 if (found != session.live.end()) session.live.erase(found);
                 return respond(client, "200 OK", json, "{}");
             }
-            if (verb != "step" || found == session.live.end()) {
+            if ((verb != "step" && verb != "sync") || found == session.live.end()) {
                 return respond(client, "404 Not Found", json, "{\"error\":\"RTS 会话已关闭\"}");
             }
             live = found->second;
@@ -213,7 +369,7 @@ void serve_rts(SOCKET client, Session& session, const Request& request) {
         {
             std::lock_guard lock(live->mutex);
             if (!live->simulation) throw std::runtime_error("RTS session not ready");
-            live->simulation->advance(input, output);
+            live->simulation->advance(input, output, verb == "sync");
         }
         respond(client, "200 OK", json, output.str());
     } catch (const std::exception& error) {
@@ -244,6 +400,7 @@ void serve_request(SOCKET client, Session& session) {
         }
     }
     if (request.method == "POST" && request.app_header) {
+        if (request.path.rfind("/api/sync/", 0) == 0) return serve_sync(client, session, request);
         if (request.path.rfind("/api/rts/", 0) == 0) return serve_rts(client, session, request);
         if (request.path == "/api/exit") {
             respond(client, "200 OK", plain, "已退出。");
@@ -322,16 +479,36 @@ void pathlab_desktop(unsigned short port, bool open_browser) {
         fd_set ready;
         FD_ZERO(&ready);
         FD_SET(server.id, &ready);
+        std::shared_ptr<Socket> lan;
+        {
+            std::lock_guard lock(session.lan_mutex);
+            lan = session.lan_socket;
+        }
+        if (lan) FD_SET(lan->id, &ready);
         timeval timeout{0, 200000};
         const int count = select(0, &ready, nullptr, nullptr, &timeout);
         if (count < 0) throw std::runtime_error("本地服务连接中断。");
         if (!count || session.stopped) continue;
-        const auto client = accept(server.id, nullptr, nullptr);
-        if (client == INVALID_SOCKET) continue;
-        if (clients.size() >= 16) closesocket(client);
-        else {
-            clients.push_back(std::async(std::launch::async, [client, &session] {
-                try { serve_request(client, session); } catch (const std::exception&) {}
+        if (FD_ISSET(server.id, &ready)) {
+            const auto client = accept(server.id, nullptr, nullptr);
+            if (client != INVALID_SOCKET) {
+                if (clients.size() >= 32) closesocket(client);
+                else clients.push_back(std::async(std::launch::async, [client, &session] {
+                    try { serve_request(client, session); } catch (const std::exception&) {}
+                }));
+            }
+        }
+        if (lan && FD_ISSET(lan->id, &ready)) {
+            const auto client = accept(lan->id, nullptr, nullptr);
+            if (client == INVALID_SOCKET) continue;
+            std::shared_ptr<LockstepRoom> room;
+            {
+                std::lock_guard lock(session.lan_mutex);
+                if (lan == session.lan_socket) room = session.room;
+            }
+            if (!room || clients.size() >= 32) closesocket(client);
+            else clients.push_back(std::async(std::launch::async, [client, room] {
+                try { serve_lan(client, room); } catch (const std::exception&) {}
             }));
         }
     }
