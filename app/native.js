@@ -23,13 +23,13 @@ export function searchNative({ grid, start, goal }, algorithm, settings) {
     ...xyz(start), ...xyz(goal), blocked.length, ...blocked]);
 }
 
-export function startNativeRts({ grid, goal, rts, buildings, units, algorithm, settings }) {
+export function startNativeRts({ grid, goal, rts, buildings, units, algorithm, movement, settings }) {
   const header = [grid.width, grid.height, ...xyz(goal)].join(' ');
   const tail = [
     buildings.length, ...buildings, units.length,
     ...units.flatMap(unit => [...xyz(unit.position), Number(unit.layer === 'air'), unit.side]),
     algorithmIds.indexOf(algorithm), settings.sector, settings.portals, settings.wide, settings.stride,
-    settings.representative, settings.crossing, settings.budget, settings.trace,
+    settings.representative, settings.crossing, settings.budget, settings.trace, movement,
   ].join(' ');
   return request(new Blob([header, ' ', rts.flags, ' ', tail], { type: 'application/octet-stream' }), '/api/rts/start');
 }

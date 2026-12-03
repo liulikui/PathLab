@@ -204,6 +204,12 @@ int pl_squad_command_selected(pl_squad* squad, pl_point point, const int32_t* un
 int pl_squad_step(pl_squad* squad) {
     return guarded(0, [&] { checked(squad).value.step(); return 1; });
 }
+int pl_squad_set_movement_rule(pl_squad* squad, pl_rts_movement movement) {
+    return guarded(0, [&] {
+        checked(squad).value.set_movement_rule(static_cast<pl::RtsMovement>(movement));
+        return 1;
+    });
+}
 int pl_squad_set_unit_footprint(pl_squad* squad, int32_t unit_id, int32_t side) {
     return guarded(0, [&] {
         if (!checked(squad).value.set_unit_footprint(unit_id, side)) {

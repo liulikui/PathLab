@@ -18,6 +18,8 @@ function firstAtOrAfter(samples, tick) {
 }
 
 const operationNames = {
+  'movement / push': '检查并尝试局部推挤',
+  'movement / yield': '被推挤后让出位置',
   'RtsMap::graph': '生成当前碰撞通行图',
   'Graph::neighbors': '检查下一步可通行的邻格',
   'Hierarchy::build': '构建分层索引',

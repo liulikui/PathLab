@@ -156,14 +156,18 @@ const char* algorithm_name(RtsAlgorithm algorithm) {
         case RtsAlgorithm::flow: return "search / Flow";
         case RtsAlgorithm::hpa: return "route / HPA*";
         case RtsAlgorithm::mma: return "route / MMA";
+        case RtsAlgorithm::sc2: return "search / A*";
     }
     return "route";
 }
 
 SearchResult rts_route(const Graph& graph, Point start, Point goal,
                        const RtsOptions& options) {
-    if (options.algorithm < RtsAlgorithm::astar || options.algorithm > RtsAlgorithm::mma) {
+    if (options.algorithm < RtsAlgorithm::astar || options.algorithm > RtsAlgorithm::sc2) {
         throw std::invalid_argument("Unknown RTS algorithm");
+    }
+    if (options.algorithm == RtsAlgorithm::sc2) {
+        return search(graph, start, goal, {Algorithm::astar, options.max_expanded});
     }
     if (options.algorithm == RtsAlgorithm::astar || options.algorithm == RtsAlgorithm::dijkstra ||
         options.algorithm == RtsAlgorithm::flow) {
@@ -266,6 +270,11 @@ std::size_t Squad::occupancy_group(Layer layer) const noexcept {
 }
 
 Squad::Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& options) : map_(map), options_(options) {
+    if (options_.algorithm == RtsAlgorithm::sc2) {
+        options_.algorithm = RtsAlgorithm::astar;
+        options_.movement = RtsMovement::sc2_push;
+    }
+    set_movement_rule(options_.movement);
     std::sort(units.begin(), units.end(), [](const Unit& a, const Unit& b) { return a.id < b.id; });
     std::array<std::vector<Cell>, 2> occupied;
     for (const auto unit : units) {
@@ -341,6 +350,7 @@ void Squad::plan(const std::vector<std::int32_t>& selected_ids) {
         state.path.clear();
         state.waypoints.clear();
         state.next_waypoint = 0;
+        state.segment_blocked = false;
         using Candidate = std::tuple<Cost, std::int64_t, Cell>;
         const Candidate none{infinite_cost, 0, no_cell};
         auto best = none;
@@ -431,13 +441,19 @@ void Squad::refine(UnitState& state, const Graph& graph) {
     auto part = measured(state, tick_, options_.profile_timeline, "Hierarchy::refine", [&] {
         return index->refine(unit.position, state.waypoints[state.next_waypoint]);
     });
+    // Guide a new segment through static terrain so a movable unit can yield
+    // when we reach it. Use live occupancy when repairing a blocked segment.
+    const auto terrain = options_.movement == RtsMovement::sc2_push && !state.segment_blocked ?
+        map_.graph(unit.layer, unit.radius, {}, unit_side(unit)) : nullptr;
+    const auto& validation = terrain ? *terrain : graph;
     bool valid = part.status == SearchStatus::found;
     for (std::size_t i = 1; valid && i < part.path.size(); ++i) {
-        const auto edges = graph.neighbors(graph.id(part.path[i - 1]));
-        const auto next = graph.id(part.path[i]);
+        const auto edges = validation.neighbors(validation.id(part.path[i - 1]));
+        const auto next = validation.id(part.path[i]);
         valid = std::any_of(edges.begin(), edges.end(), [next](Edge edge) { return edge.cell == next; });
     }
     if (valid) {
+        state.segment_blocked = false;
         ++state.next_waypoint;
         if (part.path.size() > 1) state.path.assign(part.path.begin() + 1, part.path.end());
         return;
@@ -446,6 +462,7 @@ void Squad::refine(UnitState& state, const Graph& graph) {
         return search(graph, unit.position, state.waypoints[state.next_waypoint], {Algorithm::astar, options_.max_expanded});
     });
     if (local.status == SearchStatus::found) {
+        state.segment_blocked = false;
         ++state.next_waypoint;
         if (local.path.size() > 1) state.path.assign(local.path.begin() + 1, local.path.end());
         return;
@@ -460,6 +477,7 @@ void Squad::refine(UnitState& state, const Graph& graph) {
         state.path.assign(direct.path.begin() + 1, direct.path.end());
         state.waypoints.clear();
         state.next_waypoint = 0;
+        state.segment_blocked = false;
     } else if (measured(state, tick_, options_.profile_timeline, "search / segment connectivity", [&] {
         const auto terrain = map_.graph(unit.layer, unit.radius, {}, unit_side(unit));
         return search(*terrain, unit.position, state.waypoints[state.next_waypoint], {Algorithm::astar, budget});
@@ -469,15 +487,102 @@ void Squad::refine(UnitState& state, const Graph& graph) {
     }
 }
 
-std::unique_ptr<Graph> Squad::movement_graph(const UnitState& state) const {
+void Squad::set_movement_rule(RtsMovement movement) {
+    if (movement != RtsMovement::avoid && movement != RtsMovement::sc2_push) {
+        throw std::invalid_argument("Unknown RTS movement rule");
+    }
+    if (options_.movement == movement) return;
+    options_.movement = movement;
+    std::vector<std::int32_t> active;
+    const auto& grid = map_.grid();
+    for (auto& state : units_) {
+        state.pushed_by.reset();
+        if (state.target && (!state.goal || grid.id(state.unit.position) != grid.id(*state.goal))) {
+            active.push_back(state.unit.id);
+        }
+    }
+    if (!active.empty()) plan(active);
+}
+
+std::unique_ptr<Graph> Squad::movement_graph(const UnitState& state, const UnitState* yielding) const {
     const auto& unit = state.unit;
     std::vector<Cell> occupied;
     for (const auto& other : units_) {
-        if (&other == &state || occupancy_group(other.unit.layer) != occupancy_group(unit.layer)) continue;
+        if (&other == &state || &other == yielding ||
+            occupancy_group(other.unit.layer) != occupancy_group(unit.layer)) continue;
         const auto cells = map_.footprint_cells_side(other.unit.position, unit_side(other.unit));
         occupied.insert(occupied.end(), cells.begin(), cells.end());
     }
     return map_.graph(unit.layer, unit.radius, occupied, unit_side(unit));
+}
+
+bool Squad::try_push(std::size_t index, const std::vector<Point>& previous) {
+    auto& mover = units_[index];
+    const auto& unit = mover.unit;
+    const Point next = mover.path.front();
+    const auto& grid = map_.grid();
+    std::size_t blocker_index = units_.size();
+    for (std::size_t i = 0; i < units_.size(); ++i) {
+        const auto& other = units_[i];
+        if (i == index || occupancy_group(other.unit.layer) != occupancy_group(unit.layer) ||
+            !swept_overlap(unit, next, other.unit, previous[i])) continue;
+        if (blocker_index != units_.size()) return false;
+        blocker_index = i;
+    }
+    if (blocker_index == units_.size()) return false;
+    auto& blocker = units_[blocker_index];
+    const int mass = unit_side(unit) * unit_side(unit);
+    const int resistance = unit_side(blocker.unit) * unit_side(blocker.unit);
+    const bool idle = !blocker.goal || grid.id(*blocker.goal) == grid.id(blocker.unit.position);
+    if (blocker.unit.layer != unit.layer || blocker.pushed_by ||
+        grid.id(blocker.unit.position) != grid.id(previous[blocker_index]) ||
+        (mass <= resistance && !(mass == resistance && resistance <= 4 && idle))) return false;
+
+    const auto mover_graph = movement_graph(mover, &blocker);
+    const auto edges = mover_graph->neighbors(grid.id(unit.position));
+    if (std::none_of(edges.begin(), edges.end(), [&](Edge edge) { return edge.cell == grid.id(next); })) return false;
+    const auto yield_graph = movement_graph(blocker, &mover);
+    const auto lateral = [&](Point point) {
+        const int center_offset = (unit_side(blocker.unit) % 2 == 0) - (unit_side(unit) % 2 == 0);
+        const int dx = 2 * (point.x - unit.position.x) + center_offset;
+        const int dy = 2 * (point.y - unit.position.y) + center_offset;
+        return std::abs((next.x - unit.position.x) * dy - (next.y - unit.position.y) * dx);
+    };
+    const auto old = blocker.unit.position;
+    const auto candidates = yield_graph->neighbors(grid.id(old));
+    std::optional<std::tuple<int, Cost, Cell>> best;
+    for (const auto edge : candidates) {
+        const auto destination = grid.point(edge.cell);
+        auto shifted = blocker.unit;
+        shifted.position = destination;
+        bool clear = true;
+        for (std::size_t j = 0; j < units_.size(); ++j) {
+            if (j == index || j == blocker_index ||
+                occupancy_group(units_[j].unit.layer) != occupancy_group(blocker.unit.layer)) continue;
+            if (swept_overlap(blocker.unit, destination, units_[j].unit, previous[j])) {
+                clear = false;
+                break;
+            }
+        }
+        if (!clear) continue;
+        const bool advance = !swept_overlap(unit, next, shifted, old);
+        const bool aside = lateral(destination) > lateral(old);
+        if (!advance && (!aside || swept_overlap(unit, unit.position, shifted, old))) continue;
+        const auto candidate = std::make_tuple(aside ? (advance ? 0 : 1) : 2, edge.cost, edge.cell);
+        if (!best || candidate < *best) best = candidate;
+    }
+    if (!best) return false;
+    measured(blocker, tick_, options_.profile_timeline, "movement / yield", [&] {
+        blocker.unit.position = grid.point(std::get<2>(*best));
+        blocker.pushed_by = unit.id;
+        blocker.path.clear();
+        return true;
+    });
+    if (std::get<0>(*best) != 1) {
+        mover.unit.position = next;
+        mover.path.erase(mover.path.begin());
+    }
+    return true;
 }
 
 void Squad::recover_formation() {
@@ -579,15 +684,19 @@ void Squad::step() {
     bool segment_spent = false;
     bool moved = false;
     std::vector<Point> previous;
-    if (options_.shared_unit_occupancy) {
+    const bool pushing = options_.movement == RtsMovement::sc2_push;
+    if (options_.shared_unit_occupancy || pushing) {
         previous.reserve(units_.size());
-        for (const auto& state : units_) previous.push_back(state.unit.position);
+        for (auto& state : units_) {
+            previous.push_back(state.unit.position);
+            state.pushed_by.reset();
+        }
     }
     for (std::size_t i = 0; i < units_.size(); ++i) {
         const auto index = options_.incremental_hierarchy || options_.shared_unit_occupancy ? (i + tick_) % units_.size() : i;
         auto& state = units_[index];
         auto& unit = state.unit;
-        if (!state.goal || grid.id(unit.position) == grid.id(*state.goal)) continue;
+        if (state.pushed_by || !state.goal || grid.id(unit.position) == grid.id(*state.goal)) continue;
         const auto graph = measured(state, tick_, options_.profile_timeline, "RtsMap::graph", [&] {
             return movement_graph(state);
         });
@@ -599,13 +708,21 @@ void Squad::step() {
         const auto edges = measured(state, tick_, options_.profile_timeline, "Graph::neighbors", [&] {
             return graph->neighbors(graph->id(unit.position));
         });
-        if (state.path.empty() || std::none_of(edges.begin(), edges.end(), [&](Edge edge) {
+        const bool blocked_step = state.path.empty() || std::none_of(edges.begin(), edges.end(), [&](Edge edge) {
             return edge.cell == graph->id(state.path.front());
-        })) {
+        });
+        if (blocked_step) {
+            if (pushing && !state.path.empty() && measured(state, tick_, options_.profile_timeline, "movement / push", [&] {
+                return try_push(index, previous);
+            })) {
+                moved = true;
+                continue;
+            }
             if (state.path.empty() && state.next_waypoint < state.waypoints.size()) continue;
             if (!state.path.empty() && !state.waypoints.empty() && state.next_waypoint > 0) {
                 --state.next_waypoint;
                 state.path.clear();
+                state.segment_blocked = true;
                 continue;
             }
             state.waypoints.clear();
@@ -623,7 +740,8 @@ void Squad::step() {
         if (!state.path.empty()) {
             bool clear = true;
             for (std::size_t j = 0; j < previous.size(); ++j) {
-                if (j != index && swept_overlap(unit, state.path.front(), units_[j].unit, previous[j])) {
+                if (j != index && occupancy_group(unit.layer) == occupancy_group(units_[j].unit.layer) &&
+                    swept_overlap(unit, state.path.front(), units_[j].unit, previous[j])) {
                     clear = false;
                     break;
                 }

@@ -68,7 +68,8 @@ pl_result* pl_hierarchy_search(const pl_hierarchy* hierarchy, pl_point start, pl
 typedef struct { uint8_t height, ramp, ground_blocked, air_blocked; } pl_tile;
 typedef struct { int32_t id; pl_point position; pl_layer layer; int32_t radius; int32_t footprint_side; } pl_unit;
 typedef struct { pl_unit unit; int has_goal; pl_point goal; size_t path_size; } pl_unit_state;
-typedef enum { PL_RTS_ASTAR, PL_RTS_DIJKSTRA, PL_RTS_JPS, PL_RTS_FLOW, PL_RTS_HPA, PL_RTS_MMA } pl_rts_algorithm;
+typedef enum { PL_RTS_ASTAR, PL_RTS_DIJKSTRA, PL_RTS_JPS, PL_RTS_FLOW, PL_RTS_HPA, PL_RTS_MMA, PL_RTS_SC2 } pl_rts_algorithm;
+typedef enum { PL_RTS_AVOID, PL_RTS_SC2_PUSH } pl_rts_movement;
 typedef struct {
     pl_rts_algorithm algorithm;
     pl_hierarchy_options hierarchy;
@@ -93,6 +94,7 @@ int pl_squad_command(pl_squad* squad, pl_point point);
 int pl_squad_command_selected(pl_squad* squad, pl_point point, const int32_t* unit_ids, size_t count);
 int pl_squad_set_unit_footprint(pl_squad* squad, int32_t unit_id, int32_t side);
 int pl_squad_step(pl_squad* squad);
+int pl_squad_set_movement_rule(pl_squad* squad, pl_rts_movement movement);
 uint64_t pl_squad_tick(const pl_squad* squad);
 size_t pl_squad_size(const pl_squad* squad);
 int pl_squad_unit_at(const pl_squad* squad, size_t index, pl_unit_state* state);

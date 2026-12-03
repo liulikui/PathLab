@@ -148,7 +148,8 @@ struct Tile {
     std::uint8_t height = 0;
     bool ramp = false, ground = false, air = false;
 };
-enum class RtsAlgorithm { astar, dijkstra, jps, flow, hpa, mma };
+enum class RtsAlgorithm { astar, dijkstra, jps, flow, hpa, mma, sc2 }; // sc2 is a legacy preset.
+enum class RtsMovement { avoid, sc2_push };
 struct RtsOptions {
     RtsAlgorithm algorithm = RtsAlgorithm::astar;
     HierarchyOptions hierarchy{};
@@ -156,6 +157,7 @@ struct RtsOptions {
     bool incremental_hierarchy = false;
     bool shared_unit_occupancy = false;
     bool profile_timeline = false;
+    RtsMovement movement = RtsMovement::avoid;
 };
 
 class RtsMap {
@@ -208,6 +210,8 @@ struct UnitState {
     struct ProfileSample { std::uint64_t tick; Profile total; std::vector<ProfileCall> calls; };
     std::vector<std::string> profile_apis;
     std::vector<ProfileSample> profile_timeline;
+    std::optional<std::int32_t> pushed_by;
+    bool segment_blocked = false;
 };
 
 class Squad {
@@ -218,6 +222,7 @@ public:
     void command(Point target, const std::vector<std::int32_t>& selected_ids);
     void step();
     bool set_unit_footprint(std::int32_t id, int side);
+    void set_movement_rule(RtsMovement movement);
     std::uint64_t tick() const noexcept { return tick_; }
     const std::vector<UnitState>& units() const noexcept { return units_; }
     void clear_profile_timeline() noexcept;
@@ -227,7 +232,8 @@ private:
     std::vector<UnitState> units_;
     RtsOptions options_;
     std::size_t occupancy_group(Layer layer) const noexcept;
-    std::unique_ptr<Graph> movement_graph(const UnitState& state) const;
+    std::unique_ptr<Graph> movement_graph(const UnitState& state, const UnitState* yielding = nullptr) const;
+    bool try_push(std::size_t index, const std::vector<Point>& previous);
     void plan(const std::vector<std::int32_t>& selected_ids);
     void refine(UnitState& state, const Graph& graph);
     void prefetch_segment();

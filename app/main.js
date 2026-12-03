@@ -137,10 +137,11 @@ function refreshControls() {
   document.querySelectorAll('[data-mode]').forEach(button =>
     button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
   $('description').textContent = modes[mode][0];
-  $('map-name').textContent = example ? modes[mode][1] : '自定义地图';
+  $('map-name').textContent = terrain.pushDemo ? '推挤实验场' : example ? modes[mode][1] : '自定义地图';
   $('dimensions').textContent = [grid.width, grid.height, ...(grid.depth > 1 ? [grid.depth] : [])].join(' × ');
   $('layer-tools').hidden = grid.depth === 1;
   $('rts-tools').hidden = !rts;
+  $('push-scenario-hint').hidden = !terrain.pushDemo || $('movement-rule').value !== '1';
   $('placement-settings').hidden = !rts || (!manual && brush !== 'place');
   $('select-unit').setAttribute('aria-pressed', String(brush === 'select'));
   $('place-unit').setAttribute('aria-pressed', String(brush === 'place'));
@@ -379,6 +380,7 @@ function updateUnitControls(squad) {
   $('unit-performance').hidden = !rts;
   $('collision-side').disabled = rts && working;
   $('footprint-unit').disabled = rts && working;
+  $('movement-rule').disabled = rts && working;
   if (!rts) return;
   const field = $('footprint-unit');
   const units = squad?.units ?? [];
@@ -526,7 +528,7 @@ function makeScenario() {
     }
   }
   return { ...terrain, rts: { flags: rts.flags.slice() }, buildings: [...buildings], units,
-    edits: [], moves: [], changes: [], algorithm, settings: { ...settings() } };
+    edits: [], moves: [], changes: [], algorithm, movement: Number($('movement-rule').value), settings: { ...settings() } };
 }
 
 function currentSquad() {
@@ -542,9 +544,9 @@ function visualSquad(squad = currentSquad()) {
   const progress = rtsPlayback.cursor - frame;
   if (progress <= 0 || next?.tick !== squad.tick + 1) return squad;
   return { ...squad, units: squad.units.map((unit, index) => {
-    const p = unit.position, { position: to, path, goal, side } = next.units[index];
+    const p = unit.position, { position: to, path, goal, side, pushedBy } = next.units[index];
     const moving = p.x !== to.x || p.y !== to.y;
-    return { ...unit, side, goal, path: moving ? [to, ...path] : path,
+    return { ...unit, side, goal, pushedBy, path: moving ? [to, ...path] : path,
       visualPosition: { x: p.x + (to.x - p.x) * progress, y: p.y + (to.y - p.y) * progress } };
   }) };
 }
@@ -679,7 +681,7 @@ async function issueRts(actions) {
   const newSession = !run?.session || (rtsHistory && frame < lastFrame());
   // The command is applied at the native frontier. Buffered frames already
   // describe the safe motion from the interpolated pose to that boundary.
-  const preservePlayback = !newSession && Boolean(rtsPlayback) && actions[0]?.type === 0;
+  const preservePlayback = !newSession && Boolean(rtsPlayback) && [0, 4].includes(actions[0]?.type);
   if (!preservePlayback) pause();
   if (newSession) {
     const scenario = run?.session ? scenarioAtPlayhead() : preview ?? makeScenario();
@@ -701,6 +703,7 @@ async function issueRts(actions) {
       if (action.type === 0) scenario.moves.push({ tick, target: action.target });
       else if (action.type === 1) scenario.edits.push({ tick, id: action.id, enabled: Boolean(action.value) });
       else if (action.type === 2) scenario.changes.push({ tick, id: action.id, value: action.value });
+      else if (action.type === 4) scenario.movement = action.value;
     }
     terrain.buildings = buildingsAt(scenario, Infinity);
     replayView = null;
@@ -1107,6 +1110,33 @@ $('unit-type').onchange = () => {
   setRosterBrush(type === 'manual' ? 'place' : 'select');
 };
 $('select-unit').onclick = () => setRosterBrush('select');
+$('movement-rule').onchange = async event => {
+  if (run?.session) await issueRts([{ type: 4, id: 0, value: Number(event.target.value) }]);
+  else {
+    preview = null;
+    update();
+  }
+  if (run?.scenario) $('movement-rule').value = String(run.scenario.movement);
+  refreshControls();
+};
+$('push-scenario').onclick = () => {
+  const world = makeTerrain('rts', false);
+  for (const y of [13, 19]) {
+    for (let x = 0; x < world.grid.width; x++) world.rts.setTile({ x, y }, { ground: true, air: true });
+  }
+  world.start = { x: 4, y: 16 };
+  world.goal = { x: 28, y: 16 };
+  world.manualUnits = [{ id: 1, position: world.start, side: 3, layer: 'ground' },
+    { id: 2, position: { x: 10, y: 16 }, side: 1, layer: 'ground' },
+    { id: 3, position: { x: 16, y: 16 }, side: 1, layer: 'ground' },
+    { id: 4, position: { x: 23, y: 9 }, side: 5, layer: 'ground' }];
+  worlds.set('rts', { ...world, view: {}, pushDemo: true });
+  $('unit-type').value = 'manual';
+  $('movement-rule').value = '1';
+  switchWorld('rts');
+  selected.add(1);
+  updateUnitSelection(1);
+};
 $('place-unit').onclick = () => {
   if ($('unit-type').value !== 'manual' && brush !== 'place') $('placement-side').value = collisionSide();
   setRosterBrush(brush === 'place' ? 'select' : 'place');

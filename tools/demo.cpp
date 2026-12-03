@@ -205,6 +205,7 @@ void Demo::json_frame(const Squad& squad) {
                   << "\",\"radius\":" << unit.radius << ",\"side\":"
                   << (unit.footprint_side ? unit.footprint_side : unit.radius * 2 + 1) << ",\"position\":";
         json_point(unit.position);
+        if (state.pushed_by) output_ << ",\"pushedBy\":" << *state.pushed_by;
         output_ << ",\"goal\":";
         if (state.goal) json_point(*state.goal);
         else output_ << "null";
@@ -263,7 +264,7 @@ Demo::RtsSetup Demo::read_rts_setup(int width, int height, bool interactive, boo
     options.shared_unit_occupancy = extended;
     options.profile_timeline = extended;
     if (interactive) {
-        options.algorithm = static_cast<RtsAlgorithm>(read(0, 5));
+        options.algorithm = static_cast<RtsAlgorithm>(read(0, 6));
         options.hierarchy = {read(4, 64), static_cast<HpaPortals>(read(0, 2)), read(2, 64), read(2, 64),
                              static_cast<MmaRepresentative>(read(0, 1)), static_cast<MmaCrossing>(read(0, 1))};
         if (large) {
@@ -425,7 +426,12 @@ struct RtsSession::State {
 RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     Demo io(input, output);
     const auto width = io.read(1, 4096), height = io.read(1, 4096);
-    state_ = std::make_unique<State>(io.read_rts_setup(width, height, true, true, true));
+    auto setup = io.read_rts_setup(width, height, true, true, true);
+    input >> std::ws;
+    if (input.peek() != std::char_traits<char>::eof()) {
+        setup.options.movement = static_cast<RtsMovement>(io.read(0, 1));
+    }
+    state_ = std::make_unique<State>(std::move(setup));
     output << "{\"frames\":[";
     io.json_frame(state_->squad);
     output << "],\"performance\":[],\"active\":false,\"rejected\":[]}";
@@ -441,11 +447,11 @@ void RtsSession::advance(std::istream& input, std::ostream& output) {
     struct Action { int type, id, value; };
     std::vector<Action> actions;
     for (int i = 0; i < count; ++i) {
-        const auto type = io.read(0, 3);
+        const auto type = io.read(0, 4);
         const auto id = type == 0 ? grid.id(io.read_point(grid)) :
             type == 3 ? io.read(1, static_cast<int>(squad.units().size())) : io.read(0, grid.size() - 1);
         const auto value = type == 0 ? io.read(1, (1 << squad.units().size()) - 1) :
-            type == 1 ? io.read(0, 1) : type == 2 ? io.read(0, 15) : io.read(1, 7);
+            type == 1 || type == 4 ? io.read(0, 1) : type == 2 ? io.read(0, 15) : io.read(1, 7);
         actions.push_back({type, id, value});
     }
     std::vector<std::size_t> rejected;
@@ -469,6 +475,8 @@ void RtsSession::advance(std::istream& input, std::ostream& output) {
                 });
             }))) rejected.push_back(i);
             else Demo::edit_building(*map, {0, id, value != 0});
+        } else if (type == 4) {
+            squad.set_movement_rule(static_cast<RtsMovement>(value));
         } else if (type == 2 ? !Demo::change_rts_tile(*map, squad, id, value) : !squad.set_unit_footprint(id, value)) {
             rejected.push_back(i);
         }

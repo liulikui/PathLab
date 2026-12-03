@@ -267,6 +267,70 @@ void segment_prefetch_test() {
     require(group.units().front().unit.position.x == 123, "Prefetch unit did not arrive");
 }
 
+void sc2_push_test() {
+    const auto run = [](int mover_side, int blocker_side, bool expect_push,
+                        RtsAlgorithm algorithm = RtsAlgorithm::astar, bool corridor = false) {
+        RtsMap map(40, 24);
+        if (corridor) {
+            for (int y = 0; y < 24; ++y) {
+                if (y >= 10 && y <= 14) continue;
+                for (int x = 0; x < 40; ++x) map.set_tile({x, y}, {0, false, true, false});
+            }
+        }
+        RtsOptions options;
+        options.algorithm = algorithm;
+        options.movement = expect_push || !corridor ? RtsMovement::sc2_push : RtsMovement::avoid;
+        options.incremental_hierarchy = true;
+        options.shared_unit_occupancy = true;
+        options.profile_timeline = true;
+        Squad group(map, {{1, {5, 12}, Layer::ground, 0, mover_side},
+                          {2, {15, 12}, Layer::ground, 0, blocker_side}}, options);
+        group.command({33, 12}, {1});
+        std::vector<Cell> trace;
+        bool pushed = false;
+        for (int tick = 0; tick < 65; ++tick) {
+            const auto a = group.units()[0].unit.position;
+            const auto b = group.units()[1].unit.position;
+            group.step();
+            const auto& mover = group.units()[0];
+            const auto& blocker = group.units()[1];
+            if (blocker.pushed_by) {
+                require(*blocker.pushed_by == 1, "Unexpected pushing unit");
+                pushed = true;
+            }
+            for (const auto fraction : {1, 2, 3, 4}) {
+                const auto bounds = [fraction](Point start, Point end, int side) {
+                    const int low = 4 * ((side - 1) / 2);
+                    return Point{(4 - fraction) * start.x + fraction * end.x - low,
+                                 (4 - fraction) * start.y + fraction * end.y - low};
+                };
+                const auto first = bounds(a, mover.unit.position, mover_side);
+                const auto second = bounds(b, blocker.unit.position, blocker_side);
+                require(first.x + 4 * mover_side <= second.x || second.x + 4 * blocker_side <= first.x ||
+                        first.y + 4 * mover_side <= second.y || second.y + 4 * blocker_side <= first.y,
+                        "Push overlapped the swept footprints");
+            }
+            trace.push_back(map.grid().id(mover.unit.position));
+            trace.push_back(map.grid().id(blocker.unit.position));
+        }
+        const auto& mover = group.units()[0];
+        const auto& blocker = group.units()[1];
+        if (expect_push || !corridor) require(mover.unit.position.x == 33, "SC2-style movement did not reach the goal");
+        require(pushed == expect_push, "Unexpected displacement for the relative footprint sizes");
+        require(expect_push ? blocker.unit.position.y != 12 : map.grid().id(blocker.unit.position) == map.grid().id({15, 12}),
+                "Blocker did not yield sideways or stay anchored as expected");
+        return trace;
+    };
+    const auto trace = run(3, 1, true);
+    require(trace == run(3, 1, true), "Push simulation was not deterministic");
+    run(1, 5, false);
+    run(3, 3, false);
+    run(1, 1, true);
+    for (const auto algorithm : {RtsAlgorithm::dijkstra, RtsAlgorithm::jps, RtsAlgorithm::flow,
+                                 RtsAlgorithm::hpa, RtsAlgorithm::mma}) run(3, 1, true, algorithm, true);
+    run(3, 1, false, RtsAlgorithm::hpa, true);
+}
+
 void mixed_formation_test() {
     RtsMap map(32, 32);
     RtsOptions options;
@@ -444,6 +508,7 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         wide_formation_recovery_test();
         incremental_test();
         segment_prefetch_test();
+        sc2_push_test();
         rts_tests();
         large_grid(full, output);
         output << "PathLab C++ tests passed\n";

@@ -334,6 +334,14 @@ export function makeRenderer(canvas) {
           drawOccupancy(position, unit.side, isSelected ? colors.path : color, isSelected);
         }
         dot({ x: position.x + offset, y: position.y + offset }, color, cell * (.28 + (unit.side - 1) * .06), 0);
+        if (unit.pushedBy) {
+          const [x, y] = center({ x: position.x + offset, y: position.y + offset });
+          ctx.beginPath();
+          ctx.arc(x, y, cell * (.42 + (unit.side - 1) * .06), 0, Math.PI * 2);
+          ctx.strokeStyle = '#ffa66a';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
       }
     }
     if (placement) drawOccupancy(placement.position, placement.side, placement.valid ? colors.start : colors.goal, true);
