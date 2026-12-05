@@ -87,6 +87,8 @@ let markedUntil = 0;
 let counters;
 let generation = 0;
 let working = false;
+let rtsActionInFlight = null;
+const queuedRtsMoves = [];
 let failure = '';
 let rtsWarmup = null;
 let rtsWarmupTimer = null;
@@ -236,6 +238,8 @@ function invalidate() {
   pause();
   closeNativeRts(run?.session);
   generation++;
+  rtsActionInFlight = null;
+  queuedRtsMoves.length = 0;
   working = false;
   failure = '';
   run = null;
@@ -252,7 +256,7 @@ function invalidate() {
 
 function scheduleRtsWarmup() {
   clearTimeout(rtsWarmupTimer);
-  if (mode === 'rts' && hierarchical() && !network) {
+  if (mode === 'rts' && !network) {
     rtsWarmupTimer = setTimeout(() => void warmRts(), 150);
   }
 }
@@ -360,6 +364,8 @@ function reached(unit) {
 }
 
 function update() {
+  if (!working && !rtsActionInFlight && queuedRtsMoves.length) queueMicrotask(drainRtsMoves);
+  updateNavigationMemory(run?.memory);
   const count = lastFrame();
   const done = run && frame === count && !run.active;
   const squad = currentSquad();
@@ -367,15 +373,16 @@ function update() {
   updateUnitControls(squad);
   if (run?.events) paintMarks();
   let status = '等待运行';
-  if (rtsWarmup?.generation === generation) status = '正在准备地图分层索引…';
-  else if (working) status = '原生库计算中';
+  if (rtsWarmup?.generation === generation) status = '正在准备地图碰撞与寻路索引…';
+  else if (working) status = queuedRtsMoves.length ? '原生库计算中 · 新移动指令已排队' : '原生库计算中';
+  else if (rtsPlayback && run?.slowStep && frame === count) status = '正在等待原生模拟帧…';
   else if (failure) status = failure;
   else if (done && run.result) status = run.result.budgetExhausted ? '已达到扩展预算' :
     run.result.found ? '已找到路径' : '目标不可达';
   else if (done && squad && run.scenario?.moves.length) {
     if (ordered.length && ordered.every(reached)) {
       status = '已到达编组位';
-    } else status = '部分单位未能到达';
+    } else status = network?.started ? '编组持续无位移 · 仍有单位未到达' : '模拟已因持续无位移停止 · 仍有单位未到达';
   } else if (run && !done) status = rtsPlayback && run.active ? '实时模拟中' :
     timer || rtsPlayback ? '正在回放' : '已暂停';
   else if (mode === 'rts') status = squad?.units.length ? '左键框选，右键移动' :
@@ -652,7 +659,35 @@ async function loadRun(scenario, at = 0, bytes) {
   }
 }
 
+const memoryLabels = ['网格与位图', '地形与通行缓存', '动态占格', '分层索引', '搜索工作区', '流场'];
+const byteFormat = bytes => bytes < 1024 ? bytes + ' B' :
+  bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(2) + ' MiB';
+
+function updateNavigationMemory(rows) {
+  const panel = $('navigation-memory');
+  panel.hidden = !rows;
+  if (!rows) return;
+  const total = (mode === 'rts' ? '当前采样 ' : '最近查询快照 ') +
+    byteFormat(rows.reduce((sum, row) => sum + row[0], 0));
+  if ($('navigation-memory-total').textContent !== total) $('navigation-memory-total').textContent = total;
+  if (!panel.querySelector('details').open) return;
+  const list = $('navigation-memory-rows');
+  rows.forEach(([bytes, peak, blocks, allocations], index) => {
+    if (!list.children[index * 2]) {
+      const term = document.createElement('dt');
+      term.textContent = memoryLabels[index];
+      list.append(term, document.createElement('dd'));
+    }
+    const item = list.children[index * 2 + 1];
+    const value = byteFormat(bytes) + ' · 峰值 ' + byteFormat(peak) + ' · ' + blocks + ' 块 · 累计 ' + allocations + ' 次';
+    if (item.textContent !== value) item.textContent = value;
+  });
+}
+
+$('navigation-memory').querySelector('details').addEventListener('toggle', () => updateNavigationMemory(run?.memory));
+
 function appendLivePacket(live, packet) {
+  live.memory = packet.memory;
   for (const snapshot of packet.frames) {
     if (snapshot.tick === live.frames.at(-1)?.tick) live.frames[live.frames.length - 1] = snapshot;
     else live.frames.push(snapshot);
@@ -709,24 +744,30 @@ function appendLivePacket(live, packet) {
 
 async function liveStep(live) {
   if (live.pending) return live.pending;
+  const slowStep = setTimeout(() => {
+    if (run !== live) return;
+    live.slowStep = true;
+    update();
+  }, 250);
   live.pending = (async () => {
     try {
       const packet = await stepNativeRts(live.session, 1);
       if (run !== live) return false;
       appendLivePacket(live, packet);
       if (!live.active && frame === lastFrame() && !working) pause();
-      update();
       return true;
     } catch (error) {
       if (run === live) {
         live.active = false;
         failure = error.message;
         pause();
-        update();
       }
       return false;
     } finally {
+      clearTimeout(slowStep);
+      live.slowStep = false;
       live.pending = null;
+      if (run === live) update();
     }
   })();
   return live.pending;
@@ -742,18 +783,41 @@ function scenarioAtPlayhead() {
 }
 
 async function issueRts(actions) {
-  if (working) return;
   if (network && !(lobbyPractice() && actions.every(action => action.type === 0))) {
     queueNetworkActions(actions);
     return;
   }
+  if (working || rtsActionInFlight) {
+    const move = actions[0];
+    if (actions.length === 1 && move?.type === 0) {
+      const entry = { generation, network, move };
+      const previous = queuedRtsMoves.at(-1);
+      if (previous?.move.mask === move.mask) queuedRtsMoves[queuedRtsMoves.length - 1] = entry;
+      else queuedRtsMoves.push(entry);
+      update();
+    }
+    return;
+  }
+  const request = {};
+  rtsActionInFlight = request;
+  try {
+    await applyRtsActions(actions);
+  } finally {
+    if (rtsActionInFlight === request) {
+      rtsActionInFlight = null;
+      drainRtsMoves();
+    }
+  }
+}
+
+async function applyRtsActions(actions) {
   const newSession = !run?.session || (rtsHistory && frame < lastFrame());
   // The command is applied at the native frontier. Buffered frames already
   // describe the safe motion from the interpolated pose to that boundary.
   const preservePlayback = !newSession && Boolean(rtsPlayback) && [0, 4, 5].includes(actions[0]?.type);
   if (!preservePlayback) pause();
   if (newSession) {
-    if (!run?.session && hierarchical() && !network) {
+    if (!run?.session && !network) {
       const requestId = generation;
       working = true;
       const ready = await warmRts();
@@ -793,6 +857,16 @@ async function issueRts(actions) {
   }
 }
 
+function drainRtsMoves() {
+  if (working || rtsActionInFlight) return;
+  while (queuedRtsMoves.length) {
+    const entry = queuedRtsMoves.shift();
+    if (entry.generation !== generation || entry.network !== network || mode !== 'rts') continue;
+    void issueRts([entry.move]);
+    return;
+  }
+}
+
 function recordActions(live, packet, actions) {
   const tick = packet.frames[0].tick;
   const scenario = live.scenario;
@@ -812,7 +886,7 @@ function recordActions(live, packet, actions) {
 
 async function prepare() {
   if (mode !== 'rts') return loadRun(null);
-  if (hierarchical() && !network) return warmRts();
+  if (!network) return warmRts();
   const scenario = makeScenario();
   if (!scenario.units.length) return false;
   if (scenario.units.some(unit => terrain.grid.id(unit.position) < 0)) {
@@ -872,7 +946,7 @@ async function editBuilding(id, p) {
 }
 
 async function moveSelected(target) {
-  if (working || !selected.size) return;
+  if (!selected.size) return;
   const startOnMove = network?.host && !network.started && !network.starting && network.players.length >= 2;
   const mask = [...selected].filter(id => !(network?.started || startOnMove) || ownsNetworkUnit(network, id))
     .reduce((bits, id) => bits | (1 << (id - 1)), 0);

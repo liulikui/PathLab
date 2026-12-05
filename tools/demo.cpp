@@ -11,6 +11,17 @@ using namespace pathlab;
 
 namespace {
 
+void json_memory(std::ostream& output) {
+    output << ",\"memory\":[";
+    bool first = true;
+    for (const auto& row : memory_usage()) {
+        if (!first) output << ',';
+        first = false;
+        output << '[' << row.bytes << ',' << row.peak_bytes << ',' << row.blocks << ',' << row.allocations << ']';
+    }
+    output << ']';
+}
+
 class Demo {
 public:
     Demo(std::istream& input, std::ostream& output) : input_(input), output_(output) {}
@@ -184,7 +195,9 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
         json_array(result.next, [this](Cell cell) { output_ << cell; });
         output_ << '}';
     }
-    output_ << "}}";
+    output_ << '}';
+    json_memory(output_);
+    output_ << '}';
 }
 
 
@@ -369,6 +382,7 @@ void Demo::rts_demo(int width, int height, bool interactive, bool large, bool ex
     json_array(rejected, [this](int id) { output_ << id; });
     output_ << ",\"performance\":";
     json_performance(squad);
+    json_memory(output_);
     output_ << '}';
 }
 
@@ -443,7 +457,9 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     state_ = std::make_unique<State>(std::move(setup));
     output << "{\"frames\":[";
     io.json_frame(state_->squad);
-    output << "],\"performance\":[],\"active\":false,\"rejected\":[],\"hash\":\"" << state_->hash() << "\"}";
+    output << "],\"performance\":[],\"active\":false,\"rejected\":[],\"hash\":\"" << state_->hash() << '"';
+    json_memory(output);
+    output << '}';
 }
 
 RtsSession::~RtsSession() = default;
@@ -516,6 +532,7 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     for (std::size_t i = 0; i < rejected.size(); ++i) output << (i ? "," : "") << rejected[i];
     output << "],\"performance\":";
     io.json_performance(squad);
+    json_memory(output);
     if (lockstep) output << ",\"hash\":\"" << state_->hash() << "\"";
     output << '}';
     squad.clear_profile_timeline();

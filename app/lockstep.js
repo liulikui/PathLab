@@ -1,7 +1,7 @@
 import { MapGrid, TileMap } from './map-model.js';
 import { encodeRtsScenario } from './native.js';
 
-const protocol = 7;
+const protocol = 9;
 const algorithms = ['astar', 'dijkstra', 'jps', 'flow', 'hpa', 'mma'];
 
 async function post(path, body, binary = false, keepalive = false) {

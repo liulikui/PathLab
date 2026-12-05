@@ -6,6 +6,8 @@ static void count_event(pl_event event, void* context) {
 }
 
 int pathlab_test_c(pathlab_lab_write write, void* user) {
+    pl_memory_usage before, during, after;
+    if (!pl_set_allocator(NULL) || !pl_get_memory_usage(PL_MEMORY_GRID, &before)) return 1;
     pl_grid* grid = pl_grid_create(10, 10, 1);
     pl_point start = {0, 0, 0}, goal = {9, 9, 0};
     int expanded = 0;
@@ -15,6 +17,7 @@ int pathlab_test_c(pathlab_lab_write write, void* user) {
     int ok = pl_result_status(result) == PL_FOUND && pl_result_cost(result) == 126 &&
         expanded == 2 && pl_result_path_size(result) == 10 &&
         pl_result_path_at(result, 9, &last) && last.x == 9 && last.y == 9;
+    ok = ok && pl_get_memory_usage(PL_MEMORY_GRID, &during) && during.bytes == before.bytes + 16;
     pl_result_destroy(result);
     pl_hierarchy_options hierarchy_options = pl_hierarchy_default_options();
     hierarchy_options.sector_size = 4;
@@ -26,6 +29,7 @@ int pathlab_test_c(pathlab_lab_write write, void* user) {
         pl_result_status(result) == PL_FOUND && pl_result_stats(result).abstract_expanded > 0;
     pl_result_destroy(result);
     pl_hierarchy_destroy(hierarchy);
+    ok = ok && pl_get_memory_usage(PL_MEMORY_GRID, &after) && after.bytes == before.bytes;
 
     pl_rts_map* map = pl_rts_create(10, 10);
     pl_unit unit = {1, start, PL_GROUND, 0};

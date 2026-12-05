@@ -54,6 +54,9 @@ h2 { margin: 0 0 12px; font-size: 13px; }
 .brushes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 .brushes button { font-size: 12px; padding: 0 3px; }
 .hint { font-size: 11px; margin: 10px 0 0; color: var(--muted); line-height: 1.65; }
+#navigation-memory summary { cursor: pointer; }
+#navigation-memory-rows dt { margin-top: 10px; }
+#navigation-memory-rows dd { margin: 3px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .maps button { width: 100%; margin-bottom: 6px; text-align: left; padding: 0 9px; font-size: 12px; }
 .maps span { float: right; color: var(--muted); }
 .map-size { margin-bottom: 7px; }

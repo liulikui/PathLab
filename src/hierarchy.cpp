@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <numeric>
 #include <queue>
 #include <stdexcept>
 #include <tuple>
@@ -15,24 +16,31 @@ using NodeId = std::int32_t;
 constexpr NodeId no_node = -1;
 constexpr std::uint16_t no_label = UINT16_MAX;
 
+template<class T> using IndexBuffer = detail::Buffer<T, MemoryKind::hierarchy>;
+template<class T> using WorkBuffer = detail::Buffer<T, MemoryKind::workspace>;
+
 struct Arc {
     NodeId to;
     Cost weight;
-    Cell exit = no_cell, entry = no_cell;
 };
 
-struct Node {
-    Cell cell;
-    std::vector<Arc> arcs;
+struct Crossing {
+    Cell exit, entry;
+};
+
+struct Connection {
+    NodeId a, b;
+    Cost weight;
+    Cell exit = no_cell, entry = no_cell;
 };
 
 struct Sector {
     int x, y, width, height;
     bool clear = true;
-    std::vector<NodeId> nodes;
-    std::vector<std::uint16_t> labels;
-    std::vector<Cell> anchors;
-    std::vector<NodeId> region_components;
+    IndexBuffer<NodeId> nodes;
+    IndexBuffer<std::uint16_t> labels;
+    IndexBuffer<Cell> anchors;
+    IndexBuffer<NodeId> region_components;
 
     int local(Point p) const { return p.x - x + (p.y - y) * width; }
     Point point(int local) const { return {x + local % width, y + local / width}; }
@@ -43,16 +51,16 @@ struct Sector {
 };
 
 struct LocalTree {
-    std::vector<Cost> distances;
-    std::vector<int> parents;
+    WorkBuffer<Cost> distances;
+    WorkBuffer<int> parents;
 };
 
 LocalTree local_tree(const Grid& grid, const Sector& sector, Cell origin, Cell goal = no_cell,
                      const Graph* movement = nullptr) {
     const int start = sector.local(grid.point(origin));
-    LocalTree tree{std::vector<Cost>(sector.size(), infinite_cost), std::vector<int>(sector.size(), -1)};
+    LocalTree tree{WorkBuffer<Cost>(sector.size(), infinite_cost), WorkBuffer<int>(sector.size(), -1)};
     using Entry = std::tuple<Cost, Cost, int>;
-    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
+    std::priority_queue<Entry, WorkBuffer<Entry>, std::greater<Entry>> queue;
     const auto h = [&](Cell cell) { return goal == no_cell ? 0 : grid.estimate(cell, goal); };
     tree.distances[start] = 0;
     queue.emplace(h(origin), h(origin), start);
@@ -115,12 +123,14 @@ struct Hierarchy::Implementation {
     Abstraction method;
     HierarchyOptions options;
     int span, columns;
-    std::vector<Sector> sectors;
-    std::vector<Node> nodes;
-    std::vector<NodeId> components;
-    std::vector<std::vector<Cell>> component_anchors;
-    std::array<std::vector<Cost>, 4> landmark_costs;
-    std::size_t arcs = 0;
+    IndexBuffer<Sector> sectors;
+    IndexBuffer<Cell> nodes;
+    IndexBuffer<std::size_t> arc_offsets;
+    IndexBuffer<Arc> arcs;
+    IndexBuffer<Crossing> mma_crossings;
+    IndexBuffer<NodeId> components;
+    IndexBuffer<IndexBuffer<Cell>> component_anchors;
+    std::array<IndexBuffer<Cost>, 4> landmark_costs;
 
     Implementation(const Grid& source, Abstraction abstraction, const HierarchyOptions& settings,
                    std::shared_ptr<const Graph> terrain)
@@ -141,14 +151,41 @@ struct Hierarchy::Implementation {
                 label(sectors.back());
             }
         }
-        for (auto& sector : sectors) {
-            if (sector.x + sector.width < grid.width()) boundary(sector, true);
-            if (sector.y + sector.height < grid.height()) boundary(sector, false);
-        }
-        if (method == Abstraction::hpa) {
-            for (const auto& sector : sectors) connect_portals(sector);
+        {
+            IndexBuffer<Connection> connections;
+            for (auto& sector : sectors) {
+                if (sector.x + sector.width < grid.width()) boundary(sector, true, connections);
+                if (sector.y + sector.height < grid.height()) boundary(sector, false, connections);
+            }
+            if (method == Abstraction::hpa) {
+                for (const auto& sector : sectors) connect_portals(sector, connections);
+            }
+            pack_connections(connections);
         }
         label_components();
+    }
+
+    void pack_connections(const IndexBuffer<Connection>& connections) {
+        arc_offsets.resize(nodes.size() + 1);
+        for (const auto& edge : connections) {
+            ++arc_offsets[edge.a + 1];
+            ++arc_offsets[edge.b + 1];
+        }
+        std::partial_sum(arc_offsets.begin(), arc_offsets.end(), arc_offsets.begin());
+        arcs.resize(arc_offsets.back());
+        WorkBuffer<std::size_t> cursor(arc_offsets.begin(), arc_offsets.end() - 1);
+        if (method == Abstraction::mma) mma_crossings.resize(arcs.size());
+        // Keep the construction order of each node's neighbors for deterministic ties.
+        for (const auto& edge : connections) {
+            const auto forward = cursor[edge.a]++;
+            const auto reverse = cursor[edge.b]++;
+            arcs[forward] = {edge.b, edge.weight};
+            arcs[reverse] = {edge.a, edge.weight};
+            if (method == Abstraction::mma) {
+                mma_crossings[forward] = {edge.exit, edge.entry};
+                mma_crossings[reverse] = {edge.entry, edge.exit};
+            }
+        }
     }
 
     bool can_cross(Cell from, Cell to) const {
@@ -160,7 +197,7 @@ struct Hierarchy::Implementation {
 
     void label_components() {
         components.assign(nodes.size(), no_node);
-        std::vector<NodeId> queue;
+        WorkBuffer<NodeId> queue;
         for (NodeId node = 0; node < static_cast<NodeId>(nodes.size()); ++node) {
             if (components[node] != no_node) continue;
             const auto component = static_cast<NodeId>(component_anchors.size());
@@ -169,7 +206,8 @@ struct Hierarchy::Implementation {
             components[node] = component;
             for (std::size_t i = 0; i < queue.size(); ++i) {
                 const auto at = queue[i];
-                for (const auto arc : nodes[at].arcs) {
+                for (auto i = arc_offsets[at]; i < arc_offsets[at + 1]; ++i) {
+                    const auto& arc = arcs[i];
                     if (components[arc.to] != no_node) continue;
                     components[arc.to] = component;
                     queue.push_back(arc.to);
@@ -179,7 +217,7 @@ struct Hierarchy::Implementation {
         for (auto& sector : sectors) {
             sector.region_components.assign(sector.anchors.size(), no_node);
             for (const auto node : sector.nodes) {
-                sector.region_components[region_index(sector, nodes[node].cell)] = components[node];
+                sector.region_components[region_index(sector, nodes[node])] = components[node];
             }
             for (std::size_t local = 0; local < sector.anchors.size(); ++local) {
                 auto& component = sector.region_components[local];
@@ -204,7 +242,7 @@ struct Hierarchy::Implementation {
         std::vector<std::array<NodeId, 4>> corners(component_anchors.size(), {no_node, no_node, no_node, no_node});
         for (NodeId id = 0; id < static_cast<NodeId>(nodes.size()); ++id) {
             const auto score = [&](NodeId node, int corner) {
-                const auto p = grid.point(nodes[node].cell);
+                const auto p = grid.point(nodes[node]);
                 return (corner & 1 ? -p.x : p.x) + (corner & 2 ? -p.y : p.y);
             };
             auto& local = corners[components[id]];
@@ -216,7 +254,7 @@ struct Hierarchy::Implementation {
         for (int i = 0; i < 4; ++i) {
             auto& costs = landmark_costs[i];
             costs.assign(nodes.size(), infinite_cost);
-            std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
+            std::priority_queue<Entry, WorkBuffer<Entry>, std::greater<Entry>> queue;
             for (const auto& corner : corners) {
                 if (corner[i] == no_node) continue;
                 costs[corner[i]] = 0;
@@ -226,7 +264,8 @@ struct Hierarchy::Implementation {
                 const auto [cost, at] = queue.top();
                 queue.pop();
                 if (cost != costs[at]) continue;
-                for (const auto arc : nodes[at].arcs) {
+                for (auto j = arc_offsets[at]; j < arc_offsets[at + 1]; ++j) {
+                    const auto& arc = arcs[j];
                     if (arc.weight >= costs[arc.to] || cost >= costs[arc.to] - arc.weight) continue;
                     costs[arc.to] = cost + arc.weight;
                     queue.emplace(costs[arc.to], arc.to);
@@ -266,19 +305,13 @@ struct Hierarchy::Implementation {
 
     NodeId add_node(Sector& sector, Cell cell) {
         const auto id = static_cast<NodeId>(nodes.size());
-        nodes.push_back({cell, {}});
+        nodes.push_back(cell);
         sector.nodes.push_back(id);
         return id;
     }
 
-    void connect(NodeId a, NodeId b, Cost weight, Cell from = no_cell, Cell to = no_cell) {
-        nodes[a].arcs.push_back({b, weight, from, to});
-        nodes[b].arcs.push_back({a, weight, to, from});
-        arcs += 2;
-    }
-
     NodeId portal(Sector& sector, Cell cell) {
-        for (const auto id : sector.nodes) if (nodes[id].cell == cell) return id;
+        for (const auto id : sector.nodes) if (nodes[id] == cell) return id;
         return add_node(sector, cell);
     }
 
@@ -295,7 +328,7 @@ struct Hierarchy::Implementation {
             return;
         }
         sector.labels.assign(sector.size(), no_label);
-        std::vector<int> queue;
+        WorkBuffer<int> queue;
         for (int i = 0; i < sector.size(); ++i) {
             if (sector.labels[i] != no_label || !grid.open(grid.id(sector.point(i)))) continue;
             const auto label = static_cast<std::uint16_t>(sector.anchors.size());
@@ -335,7 +368,7 @@ struct Hierarchy::Implementation {
             }
             add_region(best.second);
         }
-        if (sector.anchors.size() <= 1) std::vector<std::uint16_t>().swap(sector.labels);
+        if (sector.anchors.size() <= 1) IndexBuffer<std::uint16_t>().swap(sector.labels);
     }
 
     std::size_t region_index(const Sector& sector, Cell cell) const {
@@ -346,7 +379,7 @@ struct Hierarchy::Implementation {
         return sector.nodes[region_index(sector, cell)];
     }
 
-    void boundary(Sector& sector, bool east) {
+    void boundary(Sector& sector, bool east, IndexBuffer<Connection>& connections) {
         const auto index = &sector - sectors.data();
         auto& other = sectors[index + (east ? 1 : columns)];
         const auto count = east ? sector.height : sector.width;
@@ -365,7 +398,7 @@ struct Hierarchy::Implementation {
                         const auto [a, b] = crossing(offset);
                         const auto left = portal(sector, a);
                         const auto right = portal(other, b);
-                        connect(left, right, 10);
+                        connections.push_back({left, right, 10});
                     };
                     if (options.hpa_portals == HpaPortals::interval) {
                         for (int at = first; at < i - 1; at += options.hpa_portal_stride) add(at);
@@ -383,11 +416,11 @@ struct Hierarchy::Implementation {
         }
         if (!movement && sector.clear && other.clear) {
             const auto a = sector.nodes.front(), b = other.nodes.front();
-            const auto p = grid.point(nodes[a].cell);
+            const auto p = grid.point(nodes[a]);
             const auto offset = options.mma_crossing == MmaCrossing::median ? (count - 1) / 2 :
                 east ? p.y - sector.y : p.x - sector.x;
             const auto [from, to] = crossing(offset);
-            connect(a, b, grid.estimate(nodes[a].cell, nodes[b].cell), from, to);
+            connections.push_back({a, b, grid.estimate(nodes[a], nodes[b]), from, to});
             return;
         }
         if (options.mma_crossing == MmaCrossing::median) {
@@ -401,7 +434,7 @@ struct Hierarchy::Implementation {
             for (const auto& [nodes_in_pair, crossings] : candidates) {
                 const auto [a, b] = nodes_in_pair;
                 const auto [from, to] = crossings[(crossings.size() - 1) / 2];
-                connect(a, b, grid.estimate(nodes[a].cell, nodes[b].cell), from, to);
+                connections.push_back({a, b, grid.estimate(nodes[a], nodes[b]), from, to});
             }
             return;
         }
@@ -410,27 +443,27 @@ struct Hierarchy::Implementation {
             const auto [from, to] = crossing(i);
             if (!can_cross(from, to)) continue;
             const auto a = region(sector, from), b = region(other, to);
-            const auto score = grid.estimate(nodes[a].cell, from) + grid.estimate(nodes[b].cell, to);
+            const auto score = grid.estimate(nodes[a], from) + grid.estimate(nodes[b], to);
             const auto [it, inserted] = best.try_emplace({a, b}, score, from, to);
             if (!inserted) it->second = std::min(it->second, std::make_tuple(score, from, to));
         }
         for (const auto& [pair, candidate] : best) {
             const auto [score, from, to] = candidate;
-            connect(pair.first, pair.second, grid.estimate(nodes[pair.first].cell, nodes[pair.second].cell), from, to);
+            connections.push_back({pair.first, pair.second, grid.estimate(nodes[pair.first], nodes[pair.second]), from, to});
         }
     }
 
-    void connect_portals(const Sector& sector) {
+    void connect_portals(const Sector& sector, IndexBuffer<Connection>& connections) {
         for (std::size_t i = 0; i + 1 < sector.nodes.size(); ++i) {
             const auto a = sector.nodes[i];
-            const auto from = nodes[a].cell;
+            const auto from = nodes[a];
             LocalTree tree;
             if (!sector.clear) tree = local_tree(grid, sector, from, no_cell, movement.get());
             for (std::size_t j = i + 1; j < sector.nodes.size(); ++j) {
                 const auto b = sector.nodes[j];
-                const auto to = nodes[b].cell;
+                const auto to = nodes[b];
                 const auto cost = sector.clear ? grid.estimate(from, to) : tree.distances[sector.local(grid.point(to))];
-                if (cost != infinite_cost) connect(a, b, cost);
+                if (cost != infinite_cost) connections.push_back({a, b, cost});
             }
         }
     }
@@ -453,7 +486,7 @@ struct Hierarchy::Implementation {
                 LocalTree tree;
                 if (!sector.clear) tree = local_tree(grid, sector, from, no_cell, movement.get());
                 for (const auto portal : sector.nodes) {
-                    const auto to = nodes[portal].cell;
+                    const auto to = nodes[portal];
                     const auto cost = sector.clear ? grid.estimate(from, to) : tree.distances[sector.local(grid.point(to))];
                     if (cost != infinite_cost) out.push_back({portal, cost});
                 }
@@ -465,7 +498,7 @@ struct Hierarchy::Implementation {
             links(first, start, start_portals);
             links(last, goal, goal_portals);
         }
-        const auto cell = [&](NodeId id) { return id == size ? start : id == size + 1 ? goal : nodes[id].cell; };
+        const auto cell = [&](NodeId id) { return id == size ? start : id == size + 1 ? goal : nodes[id]; };
         const auto estimate = [&](NodeId id) {
             auto bound = grid.estimate(cell(id), cell(end));
             if (!hpa) for (const auto& costs : landmark_costs) {
@@ -474,11 +507,11 @@ struct Hierarchy::Implementation {
             }
             return bound;
         };
-        std::vector<Cost> best(size + (hpa ? 2 : 0), infinite_cost);
+        WorkBuffer<Cost> best(size + (hpa ? 2 : 0), infinite_cost);
         struct Parent { NodeId id = no_node; Cell exit = no_cell, entry = no_cell; };
-        std::vector<Parent> parents(best.size());
+        WorkBuffer<Parent> parents(best.size());
         using Entry = std::tuple<std::uint64_t, Cost, NodeId>;
-        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
+        std::priority_queue<Entry, WorkBuffer<Entry>, std::greater<Entry>> queue;
         best[origin] = 0;
         queue.emplace(estimate(origin), estimate(origin), origin);
         if (report) report({EventType::abstract_discover, cell(origin), no_cell, 0});
@@ -494,17 +527,17 @@ struct Hierarchy::Implementation {
             ++result.stats.abstract_expanded;
             if (report) report({EventType::abstract_expand, cell(at), no_cell, g});
             if (at == end) break;
-            auto visit = [&](Arc edge) {
+            auto visit = [&](Arc edge, const Crossing* crossing = nullptr) {
                 if (crossing_allowed && at < size && edge.to < size) {
-                    const auto from = hpa ? cell(at) : edge.exit;
-                    const auto to = hpa ? cell(edge.to) : edge.entry;
+                    const auto from = crossing ? crossing->exit : cell(at);
+                    const auto to = crossing ? crossing->entry : cell(edge.to);
                     if (sector_index(from) != sector_index(to) && !crossing_allowed(grid.point(from), grid.point(to))) return;
                 }
                 if (edge.weight >= infinite_cost - g) return;
                 const auto cost = g + edge.weight;
                 if (cost >= best[edge.to]) return;
                 best[edge.to] = cost;
-                parents[edge.to] = {at, edge.exit, edge.entry};
+                parents[edge.to] = {at, crossing ? crossing->exit : no_cell, crossing ? crossing->entry : no_cell};
                 const auto heuristic = estimate(edge.to);
                 queue.emplace(std::uint64_t(cost) + heuristic, heuristic, edge.to);
                 if (report) report({EventType::abstract_discover, cell(edge.to), cell(at), cost});
@@ -512,15 +545,17 @@ struct Hierarchy::Implementation {
             if (at == size) {
                 for (const auto arc : start_portals) visit(arc);
             } else {
-                for (const auto arc : nodes[at].arcs) visit(arc);
                 if (hpa) {
+                    for (auto i = arc_offsets[at]; i < arc_offsets[at + 1]; ++i) visit(arcs[i]);
                     const auto edge = std::find_if(goal_portals.begin(), goal_portals.end(), [&](Arc arc) { return arc.to == at; });
                     if (edge != goal_portals.end()) visit({end, edge->weight});
+                } else {
+                    for (auto i = arc_offsets[at]; i < arc_offsets[at + 1]; ++i) visit(arcs[i], &mma_crossings[i]);
                 }
             }
         }
         if (best[end] == infinite_cost) return result;
-        std::vector<NodeId> route;
+        WorkBuffer<NodeId> route;
         for (NodeId id = end; id != origin; id = parents[id].id) route.push_back(id);
         std::reverse(route.begin(), route.end());
         if (waypoints) {
@@ -590,7 +625,7 @@ Hierarchy::~Hierarchy() = default;
 Hierarchy::Hierarchy(Hierarchy&&) noexcept = default;
 Hierarchy& Hierarchy::operator=(Hierarchy&&) noexcept = default;
 std::size_t Hierarchy::node_count() const noexcept { return impl_->nodes.size(); }
-std::size_t Hierarchy::edge_count() const noexcept { return impl_->arcs; }
+std::size_t Hierarchy::edge_count() const noexcept { return impl_->arcs.size(); }
 SearchResult Hierarchy::find(Point start, Point goal, std::uint64_t budget,
                              const std::function<void(const Event&)>& on_event) const {
     return impl_->find(impl_->grid.id(start), impl_->grid.id(goal), budget, on_event);

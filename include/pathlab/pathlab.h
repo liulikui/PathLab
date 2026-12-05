@@ -14,6 +14,20 @@ typedef struct pl_hierarchy pl_hierarchy;
 typedef struct pl_rts_map pl_rts_map;
 typedef struct pl_squad pl_squad;
 
+typedef struct {
+    void* (*allocate)(size_t bytes, size_t alignment, void* user);
+    void (*deallocate)(void* ptr, size_t bytes, size_t alignment, void* user);
+    void* user;
+} pl_allocator;
+typedef enum { PL_MEMORY_GRID, PL_MEMORY_TERRAIN, PL_MEMORY_OCCUPANCY, PL_MEMORY_HIERARCHY,
+               PL_MEMORY_WORKSPACE, PL_MEMORY_FLOW, PL_MEMORY_COUNT } pl_memory_kind;
+typedef struct { uint64_t bytes, peak_bytes, blocks, allocations; } pl_memory_usage;
+/* Current thread only. NULL restores defaults. Blocks retain their original callbacks.
+   Return alignment-aligned pointers or NULL on failure. Callbacks must not throw. */
+int pl_set_allocator(const pl_allocator* allocator);
+/* Process-wide tracked buffer payload, excluding allocator overhead. */
+int pl_get_memory_usage(pl_memory_kind kind, pl_memory_usage* output);
+
 typedef struct { int32_t x, y, z; } pl_point;
 typedef enum { PL_ASTAR, PL_DIJKSTRA, PL_JPS, PL_FLOW } pl_algorithm;
 typedef enum { PL_UNREACHABLE, PL_FOUND, PL_BUDGET_EXHAUSTED } pl_search_status;

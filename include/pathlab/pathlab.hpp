@@ -1,4 +1,5 @@
 #pragma once
+#include "pathlab/memory.hpp"
 
 #include <array>
 #include <cstdint>
@@ -12,7 +13,7 @@
 #include <vector>
 
 namespace pathlab {
-namespace detail { class JumpSearch; }
+namespace detail { class JumpSearch; class TerrainGraph; }
 
 using Cell = std::int32_t;
 using Cost = std::uint32_t;
@@ -53,7 +54,7 @@ public:
     int width() const noexcept { return width_; }
     int height() const noexcept { return height_; }
     int depth() const noexcept { return depth_; }
-    Cell size() const noexcept override { return static_cast<Cell>(blocked_.size()); }
+    Cell size() const noexcept override { return blocked_.empty() ? 0 : cell_count_; }
     Cell id(Point point) const noexcept override;
     Point point(Cell cell) const noexcept override;
     bool open(Cell cell) const noexcept override;
@@ -67,8 +68,10 @@ private:
     friend class detail::JumpSearch;
     std::pair<Cell, std::uint32_t> jump_ray(Cell from, int dx, int dy, Cell goal) const noexcept;
     int width_, height_, depth_;
-    std::vector<std::uint8_t> blocked_;
-    std::vector<std::uint64_t> rows_, columns_;
+    Cell cell_count_ = 0;
+    bool blocked(Cell cell) const noexcept { return (blocked_[cell >> 6] >> (cell & 63)) & 1u; }
+    detail::Buffer<std::uint64_t, MemoryKind::grid> blocked_;
+    detail::Buffer<std::uint64_t, MemoryKind::grid> rows_, columns_;
 };
 
 enum class Algorithm { astar, dijkstra, jps, flow };
@@ -100,8 +103,8 @@ struct SearchResult {
     std::vector<Point> path;
     SearchStats stats;
     // Populated for completed flow queries. Entries index the graph by cell ID.
-    std::vector<Cost> distances;
-    std::vector<Cell> next;
+    detail::Buffer<Cost, MemoryKind::flow> distances;
+    detail::Buffer<Cell, MemoryKind::flow> next;
 };
 
 SearchResult search(const Graph& graph, Point start, Point goal, const SearchOptions& options = {});
@@ -196,7 +199,7 @@ private:
         bool ground, air;
     };
     Grid grid_;
-    std::shared_ptr<std::vector<Tile>> tiles_;
+    std::shared_ptr<detail::Buffer<Tile, MemoryKind::terrain>> tiles_;
     std::size_t elevated_cells_ = 0;
     std::map<std::int32_t, Footprint> footprints_;
     std::uint64_t revision_ = 0;
@@ -255,7 +258,9 @@ private:
     std::vector<UnitState> units_;
     RtsOptions options_;
     std::size_t occupancy_group(Layer layer) const noexcept;
-    std::unique_ptr<Graph> movement_graph(const UnitState& state, const UnitState* yielding = nullptr) const;
+    const detail::TerrainGraph& static_graph(const Unit& unit) const;
+    detail::TerrainGraph movement_graph(const UnitState& state, const UnitState* yielding = nullptr) const;
+    void mark_occupancy(const Unit& unit, bool occupied);
     bool try_push(std::size_t index, const std::vector<Point>& previous);
     void schedule_plan(const std::vector<std::int32_t>& selected_ids);
     void reset_route(UnitState& state);
@@ -270,9 +275,12 @@ private:
     void prefetch_segment(UnitState& state, const Graph& terrain);
     void recover_formation();
     std::map<std::pair<Layer, int>, std::unique_ptr<Hierarchy>> indexes_;
+    std::map<std::pair<Layer, int>, std::shared_ptr<const detail::TerrainGraph>> static_graphs_;
+    std::array<detail::Buffer<std::uint64_t, MemoryKind::occupancy>, 2> occupied_;
     std::vector<std::int32_t> pending_plans_;
     struct Repair {
         std::uint64_t blocked_since = 0, next_attempt = 0, nearby_occupancy = 0;
+        std::size_t next_candidate = 0;
     };
     std::map<std::int32_t, Repair> repairs_;
     struct Reservation { std::int32_t owner; std::uint64_t expires; Point entrance, exit; };
@@ -281,6 +289,11 @@ private:
     std::map<Passage, Reservation> reservations_;
     std::map<Passage, std::map<std::int32_t, PassageWait>> passage_waiters_;
     std::uint64_t repair_work_ = 0;
+    detail::Buffer<std::uint32_t, MemoryKind::workspace> repair_collision_cache_;
+    std::uint32_t repair_collision_stamp_ = 0;
+    static constexpr int cooperative_horizon_ = 4;
+    struct MotionPrediction { Unit unit; std::array<Point, cooperative_horizon_ + 1> positions; };
+    detail::Buffer<MotionPrediction, MemoryKind::workspace> predicted_motion_;
     bool abstract_repair_used_ = false;
     std::uint64_t index_revision_ = 0;
     std::uint64_t tick_ = 0, command_revision_ = 0;

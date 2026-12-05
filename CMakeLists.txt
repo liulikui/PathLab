@@ -6,7 +6,7 @@ include(CTest)
 option(PATHLAB_BUILD_DEMO "Build the local demonstration worker" ON)
 option(PATHLAB_BUILD_LAB "Build and install the interactive examples and test launcher" ON)
 
-add_library(pathlab src/grid.cpp src/search.cpp src/hierarchy.cpp src/rts.cpp src/c_api.cpp)
+add_library(pathlab src/grid.cpp src/search.cpp src/hierarchy.cpp src/rts.cpp src/c_api.cpp src/memory.cpp)
 add_library(PathLab::pathlab ALIAS pathlab)
 target_compile_features(pathlab PUBLIC cxx_std_17)
 target_include_directories(pathlab PUBLIC

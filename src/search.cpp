@@ -16,13 +16,17 @@ struct Record {
     Cell parent = no_cell;
 };
 using Page = std::array<Record, page_size>;
+struct PageDeleter {
+    void operator()(Page* page) const noexcept { detail::free_memory(page); }
+};
 
 class SearchState {
 public:
     SearchState(const Graph& graph, const Grid* grid, bool flow, SearchResult& result)
         : width_(grid && grid->depth() == 1 ? grid->width() : 0),
           columns_((width_ + page_side - 1) / page_side),
-          pages_(flow ? 0 : width_ ? columns_ * ((grid->height() + page_side - 1) / page_side) :
+          dense_(!flow && graph.size() <= 16384 ? graph.size() : 0),
+          pages_(flow || !dense_.empty() ? 0 : width_ ? columns_ * ((grid->height() + page_side - 1) / page_side) :
                  (graph.size() + page_size - 1) / page_size), result_(result) {
         if (flow) {
             result_.distances.assign(graph.size(), infinite_cost);
@@ -31,6 +35,7 @@ public:
     }
 
     Record get(Cell id) const {
+        if (!dense_.empty()) return dense_[id];
         if (pages_.empty()) return {result_.distances[id], result_.next[id]};
         const auto [index, offset] = locate(id);
         const auto& page = pages_[index];
@@ -38,6 +43,10 @@ public:
     }
 
     void put(Cell id, Record record) {
+        if (!dense_.empty()) {
+            dense_[id] = record;
+            return;
+        }
         if (pages_.empty()) {
             result_.distances[id] = record.cost;
             result_.next[id] = record.parent;
@@ -45,7 +54,7 @@ public:
         }
         const auto [index, offset] = locate(id);
         auto& page = pages_[index];
-        if (!page) page = std::make_unique<Page>();
+        if (!page) page.reset(new (detail::allocate_memory(sizeof(Page), alignof(Page), MemoryKind::workspace)) Page{});
         (*page)[offset] = record;
     }
 
@@ -57,7 +66,8 @@ private:
     }
 
     int width_, columns_;
-    std::vector<std::unique_ptr<Page>> pages_;
+    detail::Buffer<Record, MemoryKind::workspace> dense_;
+    detail::Buffer<std::unique_ptr<Page, PageDeleter>, MemoryKind::workspace> pages_;
     SearchResult& result_;
 };
 
@@ -73,7 +83,7 @@ struct Later {
     }
 };
 
-using Frontier = std::priority_queue<Entry, std::vector<Entry>, Later>;
+using Frontier = std::priority_queue<Entry, detail::Buffer<Entry, MemoryKind::workspace>, Later>;
 
 template<class Heuristic>
 void expand_neighbors(const Edges& edges, Entry at, SearchState& records, Frontier& frontier,

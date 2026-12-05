@@ -14,6 +14,33 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+void allocator_test() {
+    struct Traffic { std::size_t allocated = 0, freed = 0; } traffic;
+    const auto grid_kind = static_cast<std::size_t>(MemoryKind::grid);
+    const auto before = memory_usage()[grid_kind];
+    require(set_allocator({
+        [](std::size_t bytes, std::size_t alignment, void* state) -> void* {
+            auto* ptr = ::operator new(bytes, std::align_val_t(alignment), std::nothrow);
+            if (ptr) ++static_cast<Traffic*>(state)->allocated;
+            return ptr;
+        },
+        [](void* ptr, std::size_t, std::size_t alignment, void* state) {
+            ++static_cast<Traffic*>(state)->freed;
+            ::operator delete(ptr, std::align_val_t(alignment));
+        },
+        &traffic
+    }), "Allocator registration failed");
+    {
+        const Grid grid(128, 128);
+        const auto live = memory_usage()[grid_kind];
+        set_allocator();
+        require(traffic.allocated == 3 && live.bytes - before.bytes == 6144,
+                "Packed grid allocations were not reported");
+    }
+    require(traffic.freed == traffic.allocated && memory_usage()[grid_kind].bytes == before.bytes,
+            "An allocation did not retain its original deallocator");
+}
+
 void check_path(const Graph& grid, const SearchResult& result) {
     Cost cost = 0;
     for (std::size_t i = 1; i < result.path.size(); ++i) {
@@ -311,6 +338,13 @@ void large_formation_projection_test() {
             require(state.goal && state.goal->x > 1024 && !state.target_redirected,
                     "A newly opened gap did not restore routes across the wall");
         }
+        for (const auto& left : squad.units()) {
+            for (const auto& right : squad.units()) {
+                if (left.unit.id >= right.unit.id) continue;
+                require(std::max(std::abs(left.goal->x - right.goal->x), std::abs(left.goal->y - right.goal->y)) >= 6,
+                        "Reachable group slots left no lane for a 3x3 unit to pass");
+            }
+        }
     }
 }
 
@@ -366,12 +400,21 @@ void hierarchical_avoidance_test() {
 
         RtsMap local(64, 32);
         options.avoidance = RtsAvoidance::local;
+        options.profile_timeline = true;
         Squad splice(local, {{1, {8, 12}, Layer::ground, 0, 3}, {2, {13, 12}, Layer::ground, 0, 3}}, options);
         splice.command({50, 12}, {1});
         for (int i = 0; i < 100; ++i) splice.step();
         require(splice.units()[0].unit.position.x == 50, "Local repair did not reconnect to the staged route");
         require(splice.units()[0].performance.count("search / local stage repair") &&
                 !splice.units()[0].performance.count("Hierarchy::replan around blockage"), "Local strategy escaped the local planner");
+        const auto& profile = splice.units()[0];
+        require(profile.performance.count("RtsMap::occupancy_view") && !profile.performance.count("RtsMap::graph"),
+                "Live movement rebuilt a collision graph");
+        for (const auto& sample : profile.profile_timeline) for (const auto& call : sample.calls) {
+            if (profile.profile_apis.at(call.api) == "search / local stage repair") {
+                require(call.total.calls == 1, "Local repair ran multiple searches for one unit in a frame");
+            }
+        }
 
         RtsMap heights(24, 16);
         for (int y = 0; y < 16; ++y) {
@@ -380,6 +423,10 @@ void hierarchical_avoidance_test() {
         const auto across = heights.route({2, 4}, {22, 4}, Layer::ground, 0, options);
         require(across.status == SearchStatus::found, "The hierarchy ignored the ramp connections");
         check_path(*heights.graph(), across);
+        Squad ramp_units(heights, {{1, {2, 4}}}, options);
+        ramp_units.command({22, 4});
+        for (int i = 0; i < 100; ++i) ramp_units.step();
+        require(ramp_units.units()[0].unit.position.x == 22, "Cached terrain edges prevented ramp navigation");
     }
 }
 
@@ -657,6 +704,17 @@ void wide_formation_recovery_test() {
     }
 }
 
+constexpr std::array<std::pair<Point, Point>, 4> detour_queries{{
+    {{1550, 500}, {2590, 580}}, {{1280, 1000}, {2800, 1000}},
+    {{320, 1250}, {3025, 1285}}, {{1300, 1700}, {3800, 1750}},
+}};
+
+Grid detour_grid() {
+    Grid grid(4096, 4096);
+    for (int y = 0; y < 2900; ++y) grid.set_blocked({2048, y});
+    return grid;
+}
+
 void large_grid(bool full, std::ostream& output) {
     Grid grid(4096, 4096);
     const Point start{32, 100}, goal{4000, 3600};
@@ -681,17 +739,13 @@ void large_grid(bool full, std::ostream& output) {
     if (full) require(walls == query("Walls flow", Algorithm::flow, goal), "Large flow cost differs");
     if (!full) return;
 
-    Grid detour(4096, 4096);
-    for (int y = 0; y < 2900; ++y) detour.set_blocked({2048, y});
-    const std::array<std::pair<Point, Point>, 4> queries{{
-        {{1550, 500}, {2590, 580}}, {{1280, 1000}, {2800, 1000}},
-        {{320, 1250}, {3025, 1285}}, {{1300, 1700}, {3800, 1750}},
-    }};
+    const auto detour = detour_grid();
+    const auto& queries = detour_queries;
     using Clock = std::chrono::steady_clock;
     auto elapsed = [](Clock::time_point time) {
         return std::chrono::duration<double, std::milli>(Clock::now() - time).count();
     };
-    std::array<Cost, queries.size()> optimal{};
+    std::array<Cost, detour_queries.size()> optimal{};
     for (const auto algorithm : {Algorithm::astar, Algorithm::jps}) {
         double total = 0;
         for (std::size_t i = 0; i < queries.size(); ++i) {
@@ -728,6 +782,7 @@ void large_grid(bool full, std::ostream& output) {
 
 int pathlab_test_cpp(bool full, std::ostream& output) {
     try {
+        allocator_test();
         grid_tests();
         hierarchy_options_test();
         collision_tests();
@@ -749,5 +804,53 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         output << error.what() << '\n';
         return 1;
     }
+    return 0;
+}
+
+int pathlab_bench_hierarchy(bool hpa, std::ostream& output) {
+    using Clock = std::chrono::steady_clock;
+    const auto millis = [](Clock::duration duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
+    constexpr auto category = static_cast<std::size_t>(MemoryKind::hierarchy);
+    const auto map = detour_grid();
+    std::array<double, 5> build_times{}, query_times{};
+    for (std::size_t trial = 0; trial < build_times.size(); ++trial) {
+        const auto before = memory_usage()[category];
+        const auto began = Clock::now();
+        Hierarchy index(map, hpa ? Abstraction::hpa : Abstraction::mma, 32);
+        build_times[trial] = millis(Clock::now() - began);
+        const auto ready = memory_usage()[category];
+        std::uint64_t signature = 14695981039346656037ull, expanded = 0;
+        for (const auto& [from, to] : detour_queries) {
+            const auto plan = index.plan(from, to);
+            const auto path = index.find(from, to);
+            if (plan.status != SearchStatus::found || path.status != SearchStatus::found) {
+                output << "Benchmark route missing\n";
+                return 1;
+            }
+            for (const auto point : plan.waypoints) {
+                signature = (signature ^ static_cast<std::uint64_t>(map.id(point))) * 1099511628211ull;
+            }
+            check_path(map, path);
+            for (const auto point : path.path) {
+                signature = (signature ^ static_cast<std::uint64_t>(map.id(point))) * 1099511628211ull;
+            }
+            expanded += path.stats.abstract_expanded;
+        }
+        constexpr int repeats = 16;
+        const auto query_start = Clock::now();
+        for (int repeat = 0; repeat < repeats; ++repeat) {
+            for (const auto& [from, to] : detour_queries) index.plan(from, to);
+        }
+        query_times[trial] = millis(Clock::now() - query_start) / (repeats * detour_queries.size());
+        if (trial == 0) {
+            output << (hpa ? "HPA*" : "MMA") << ", nodes " << index.node_count() << ", directed edges " << index.edge_count()
+                   << ", index bytes " << ready.bytes - before.bytes << ", live blocks " << ready.blocks - before.blocks
+                   << ", build allocations " << ready.allocations - before.allocations
+                   << ", index peak bytes " << ready.peak_bytes << ", expanded " << expanded << ", signature " << signature << '\n';
+        }
+    }
+    std::sort(build_times.begin(), build_times.end());
+    std::sort(query_times.begin(), query_times.end());
+    output << "Median of five, build " << build_times[2] << " ms, plan mean " << query_times[2] << " ms\n";
     return 0;
 }

@@ -19,7 +19,7 @@ void write_c(const char* text, void* context) {
 
 int command(std::string_view mode) {
     if (mode == "--help") {
-        std::cout << "pathlab_lab.exe [--c-example | --cpp-example | --tests | --full]\n";
+        std::cout << "pathlab_lab.exe [--c-example | --cpp-example | --tests | --full | --bench-hpa | --bench-mma]\n";
         return 0;
     }
     if (mode.size() > 2 && mode.substr(0, 2) == "--") return pathlab_lab_run(mode.substr(2), std::cout);
@@ -33,6 +33,7 @@ int pathlab_lab_run(std::string_view mode, std::ostream& output) {
     if (mode == "cpp-example") return pathlab_example_cpp(output);
     if (mode == "c-tests") return pathlab_test_c(write_c, &output);
     if (mode == "cpp-tests") return pathlab_test_cpp(false, output);
+    if (mode == "bench-hpa" || mode == "bench-mma") return pathlab_bench_hierarchy(mode == "bench-hpa", output);
     if (mode == "tests" || mode == "full") {
         const auto c = pathlab_test_c(write_c, &output);
         const auto cpp = pathlab_test_cpp(mode == "full", output);

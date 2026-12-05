@@ -142,6 +142,15 @@
           <p id="terrain-inspection" class="hint" hidden></p>
         </section>
         <section><h2>搜索结果</h2><div id="status" class="status" role="status">等待运行</div><p id="result-note" class="hint" hidden></p><dl id="stats"></dl></section>
+        <section id="navigation-memory" hidden>
+          <h2>寻路内存</h2>
+          <p id="navigation-memory-total"></p>
+          <details>
+            <summary>查看各模块占用与峰值</summary>
+            <p class="hint">原生进程内已跟踪的缓冲区。峰值为该进程生命周期内的记录。</p>
+            <dl id="navigation-memory-rows"></dl>
+          </details>
+        </section>
         <section><h2>图例</h2><ul id="legend"></ul></section>
       </aside>
     </div>

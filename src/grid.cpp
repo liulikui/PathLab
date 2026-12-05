@@ -8,7 +8,9 @@ namespace pathlab {
 
 Cost Graph::estimate(Cell from, Cell to) const noexcept {
     const auto a = point(from), b = point(to);
-    std::array<int, 3> delta{std::abs(a.x - b.x), std::abs(a.y - b.y), std::abs(a.z - b.z)};
+    const int dx = std::abs(a.x - b.x), dy = std::abs(a.y - b.y), dz = std::abs(a.z - b.z);
+    if (!dz) return 10 * std::max(dx, dy) + 4 * std::min(dx, dy);
+    std::array<int, 3> delta{dx, dy, dz};
     std::sort(delta.begin(), delta.end());
     return 17 * delta[0] + 14 * (delta[1] - delta[0]) + 10 * (delta[2] - delta[1]);
 }
@@ -19,7 +21,8 @@ Grid::Grid(int width, int height, int depth) : width_(width), height_(height), d
         static_cast<std::int64_t>(width) * height > limit / depth) {
         throw std::invalid_argument("Grid must have between 1 and 67,108,864 cells");
     }
-    blocked_.resize(static_cast<std::size_t>(width) * height * depth);
+    cell_count_ = width * height * depth;
+    blocked_.resize((static_cast<std::size_t>(cell_count_) + 63) / 64);
     if (depth == 1 && width >= 128 && height >= 128) {
         rows_.resize(static_cast<std::size_t>((width + 63) / 64) * height);
         columns_.resize(static_cast<std::size_t>((height + 63) / 64) * width);
@@ -37,13 +40,15 @@ Point Grid::point(Cell cell) const noexcept {
 }
 
 bool Grid::open(Cell cell) const noexcept {
-    return cell >= 0 && cell < size() && !blocked_[cell];
+    return cell >= 0 && cell < size() && !blocked(cell);
 }
 
 void Grid::set_blocked(Point p, bool blocked) {
     const auto cell = id(p);
     if (cell == no_cell) throw std::out_of_range("Cell outside grid");
-    blocked_[cell] = blocked;
+    auto& word = blocked_[cell >> 6];
+    const auto mask = std::uint64_t{1} << (cell & 63);
+    word = blocked ? word | mask : word & ~mask;
     if (!rows_.empty()) {
         auto update = [blocked](auto& words, int stride, int line, int offset) {
             auto& word = words[static_cast<std::size_t>(line) * stride + offset / 64];
@@ -65,13 +70,13 @@ Grid Grid::with_footprint(int side) const {
     if (side == 1) return *this;
     const int low = (side - 1) / 2, high = side / 2;
     Grid result(width_, height_);
-    std::vector<std::uint8_t> horizontal(size());
+    detail::Buffer<std::uint8_t, MemoryKind::workspace> horizontal(size());
     // Two sliding windows expand obstacle cells by a square footprint in linear time.
     for (int y = 0; y < height_; ++y) {
         int count = 0;
         for (int x = -high; x < width_; ++x) {
-            if (x + high < width_) count += blocked_[id({x + high, y})];
-            if (x - low - 1 >= 0) count -= blocked_[id({x - low - 1, y})];
+            if (x + high < width_) count += blocked(id({x + high, y}));
+            if (x - low - 1 >= 0) count -= blocked(id({x - low - 1, y}));
             if (x >= 0) horizontal[id({x, y})] = count != 0 || x < low || x + high >= width_;
         }
     }
@@ -141,7 +146,7 @@ Cell Grid::neighbor(Cell cell, int dx, int dy, int dz) const noexcept {
     if (x + dx < 0 || x + dx >= width_ || y + dy < 0 || y + dy >= height_) return no_cell;
     if (!dz) {
         const auto next = cell + dx + dy * width_;
-        if (blocked_[next] || (dx && dy && (blocked_[cell + dx] || blocked_[cell + dy * width_]))) return no_cell;
+        if (blocked(next) || (dx && dy && (blocked(cell + dx) || blocked(cell + dy * width_)))) return no_cell;
         return next;
     }
     const int z = cell / (width_ * height_);
@@ -150,16 +155,32 @@ Cell Grid::neighbor(Cell cell, int dx, int dy, int dz) const noexcept {
     for (int mask = 1; mask < 8; ++mask) {
         int offset = 0;
         for (int axis = 0; axis < 3; ++axis) if (mask & (1 << axis)) offset += offsets[axis];
-        if (blocked_[cell + offset]) return no_cell;
+        if (blocked(cell + offset)) return no_cell;
     }
     return cell + offsets[0] + offsets[1] + offsets[2];
 }
 
 Edges Grid::neighbors(Cell cell) const noexcept {
     Edges edges;
-    const int vertical = depth_ > 1 ? 1 : 0;
+    if (depth_ == 1) {
+        if (!open(cell)) return edges;
+        const int y = cell / width_, x = cell - y * width_;
+        const bool left = x > 0 && !blocked(cell - 1);
+        const bool right = x + 1 < width_ && !blocked(cell + 1);
+        const auto add_row = [&](Cell center) {
+            if (blocked(center)) return;
+            if (left && !blocked(center - 1)) edges.add(center - 1, 14);
+            edges.add(center, 10);
+            if (right && !blocked(center + 1)) edges.add(center + 1, 14);
+        };
+        if (y > 0) add_row(cell - width_);
+        if (left) edges.add(cell - 1, 10);
+        if (right) edges.add(cell + 1, 10);
+        if (y + 1 < height_) add_row(cell + width_);
+        return edges;
+    }
     constexpr Cost costs[]{0, 10, 14, 17};
-    for (int dz = -vertical; dz <= vertical; ++dz) {
+    for (int dz = -1; dz <= 1; ++dz) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 const auto next = neighbor(cell, dx, dy, dz);

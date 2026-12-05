@@ -17,6 +17,7 @@ int pathlab_test_c(pathlab_lab_write write, void* user);
 
 int pathlab_example_cpp(std::ostream& output);
 int pathlab_test_cpp(bool full, std::ostream& output);
+int pathlab_bench_hierarchy(bool hpa, std::ostream& output);
 int pathlab_lab_run(std::string_view mode, std::ostream& output);
 #endif
 

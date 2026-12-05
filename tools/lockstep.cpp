@@ -14,7 +14,7 @@ using Clock = std::chrono::steady_clock;
 using Action = std::array<int, 5>;
 
 namespace {
-constexpr int version = 7;
+constexpr int version = 9;
 constexpr int max_players = 4;
 constexpr auto frame_interval = std::chrono::milliseconds(100);
 
