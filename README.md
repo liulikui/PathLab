@@ -19,8 +19,8 @@ Windows 下双击 `build/install/bin/pathlab_lab.exe`。默认浏览器会打开
 
 | 页面 | 可以做什么 |
 | --- | --- |
-| **2D 网格** | 编辑障碍、指定起终点、比较算法、暂停或单步查看搜索过程 |
-| **RTS 模拟** | 摆放单位、框选编组、移动、编辑地形、查看每个单位的性能时间轴 |
+| **2D 网格** | 编辑障碍、比较单单位寻路，也可给多个单位分别设置起终点并回放避让 |
+| **RTS 模拟** | 摆放单位、框选编组、独立选择寻路算法和移动规则、查看逐单位性能时间轴、局域网帧同步 |
 | **接入与测试** | 阅读 C/C++ 示例，运行回归测试和 4096 × 4096 基准 |
 
 开发时可先构建 `pathlab_demo`，再运行 `node server.js` 并打开 [本地开发预览](http://127.0.0.1:4173/)。
@@ -42,8 +42,8 @@ Windows 下双击 `build/install/bin/pathlab_lab.exe`。默认浏览器会打开
 
 | 分层设置 | 界面可调参数 |
 | --- | --- |
-| 共用 | 正方形分区边长为 **32–64 的偶数**。可设置抽象扩展预算、回放事件上限和分区边界显示 |
-| HPA* | 入口选取可以用中点、按宽度选中点或两端，或按间隔取点。宽入口阈值与采样间隔为 2–64 格 |
+| 共用 | 正方形分区边长为 **32–64 的偶数**，可设置抽象扩展预算并开关分区边界显示。回放事件上限用于二维搜索回放，RTS 时间轴保留最近 600 个模拟帧 |
+| HPA*、HAA* 与 RTS 的 HPA* 粗路径 | 入口选取可以用中点、按宽度选中点或两端，或按间隔取点。宽入口阈值与采样间隔为 2–64 格 |
 | MMA | 代表点可向分区中心或连通区质心靠近。跨区口可选距两个代表点较近的候选口或候选口中位点 |
 
 抽象扩展预算设为零表示不限。回放事件上限设为零时直接显示结果。事件截断后仍能查看完整查询的路径代价、图规模和耗时。底层库接受 4–64 的偶数分区边长，便于小图和单元测试。
@@ -57,13 +57,13 @@ Windows 下双击 `build/install/bin/pathlab_lab.exe`。默认浏览器会打开
 | **JPS+** | 预计算八方向跳跃距离并在查询时截取到目标。每格的距离表约占 16 字节，4096 × 4096 时仅表就约 256 MiB。多次查询时复用 `JpsPlus` 或 C 静态索引句柄。 |
 | **CPD** | 为目标反向生成最短路径方向，再按格子 ID 压缩相邻相同方向。调用 `prepare(goal)` 可提前构建方向表，查询按段查表。C++ 默认缓存最近四个目标。 |
 | **CH、Subgoal Graph** | CH 用有限的见证搜索建立捷径边，查询双向沿收缩顺序向上搜索。Subgoal Graph 从障碍角点建立保持八方向距离的可达边。两者的实验索引支持最多 262,144 格，密集地形也可能达到预计算预算。 |
-| **LPA*、D* Lite** | `IncrementalGridSearch` 或 C 的 `pl_incremental_*` 保留队列和代价。用 `set_blocked` 修改局部地形，D* Lite 还支持 `move_start`。网页当前每次运行从一份新快照开始，连续改图复用需保留库句柄。 |
-| **HAA* 风格** | 多种方形占地共用一份门户拓扑，每条边保留各占地尺寸的合法代价。构建时用每种尺寸的 HPA* 索引生成标注，查询按尺寸细化。当前使用二维障碍格，改图后重建快照。 |
-| **Theta*** | 用保守视线检查连接可见的单元格中心，返回折线路径。直线段代价按每格 10 单位计算，欧氏长度向上取整。 |
+| **LPA\*、D\* Lite** | `IncrementalGridSearch` 或 C 的 `pl_incremental_*` 保留队列和代价。用 `set_blocked` 修改局部地形，D* Lite 还支持 `move_start`。二维网页实验每次运行从一份新快照开始，连续改图复用需保留库句柄。 |
+| **HAA\* 风格** | 多种方形占地共用一份门户拓扑，每条边保留各占地尺寸的合法代价。构建时用每种尺寸的 HPA* 索引生成标注，查询按尺寸细化。二维实验改图后重建快照。 |
+| **Theta\*** | 用保守视线检查连接可见的单元格中心，返回折线路径。直线段代价按每格 10 单位计算，欧氏长度向上取整。 |
 | **Anya／Polyanya 风格区间搜索** | 前者使用横向自由栅格条带，后者默认合并重复条带，也可通过库传入凸多边形导航网格。搜索状态包含门户上的可见区间和当前拐点。两种模式共享区间求解器，界面显示几何长度。该模块允许接触边界，使用浮点几何，可用于可视化和独立几何查询。 |
 | **时空预约、PIBT、LaCAM** | 在「多单位起终点」每行输入 `起点X 起点Y 终点X 终点Y 碰撞边长`，最多 16 个单位。时空预约按输入顺序预约未来移动，PIBT 用优先级继承与回退选下一步，LaCAM 用惰性约束扩展联合状态。三者都会检查矩形占地的扫掠碰撞。达到预算时可能无法让所有单位到达，适合单独观察拥堵案例。 |
 
-原生库提供 `JpsPlus`、`CompressedPathDatabase`、`ContractionHierarchy`、`SubgoalGraph`、`AnnotatedHierarchy`、`IncrementalGridSearch`、`NavigationMesh` 和 `plan_agents`。C ABI 的入口及句柄生命周期见 [pathlab.h](include/pathlab/pathlab.h)。RTS 的原有帧同步和移动策略继续使用已有入口。
+原生库提供 `JpsPlus`、`CompressedPathDatabase`、`ContractionHierarchy`、`SubgoalGraph`、`AnnotatedHierarchy`、`IncrementalGridSearch`、`NavigationMesh` 和 `plan_agents`。C ABI 的入口及句柄生命周期见 [pathlab.h](include/pathlab/pathlab.h)。RTS 的接入方式见下节。
 
 ## RTS 与联机
 
@@ -76,17 +76,40 @@ Windows 下双击 `build/install/bin/pathlab_lab.exe`。默认浏览器会打开
 | 碰撞体积 | 单位可设为 1 × 1 至 7 × 7。选中单位可查看实时占格，也可开关占格和移动方向线 |
 | 修改地形 | 地面阻挡和建筑限制地面单位，禁飞限制飞行单位，实体墙同时限制两类单位。修改在帧边界生效，与单位占地冲突的涂改会被拒绝 |
 
-每个模拟帧以整数格处理位置与碰撞，画面在相邻帧间插值。黄框表示碰撞体的显示位置，高亮只计算有面积交集的格子。偶数边长的整数锚点向正 X、正 Y 方向多占一格。
+每个模拟帧以整数格处理位置与碰撞，画面在相邻帧间插值。黄框表示碰撞体的显示位置，高亮只计算有面积交集的格子。偶数边长的整数锚点向正 X、正 Y 方向多占一格。桌面 RTS 的地面和飞行单位共享动态占格，各自按所属移动层检查静态地形。
 
-「移动规则」独立于路径算法，可选常规避让或 SC2 风格推挤。推挤参考公开的游戏导航分享，采用 PathLab 的方形占地与整数规则。大单位优先推动更小的同层单位。1 × 1 与 2 × 2 也可推动同尺寸空闲单位。点击「推挤示例」可单独体验。
+单机行进中可以再次右键改向。上一条原生请求未返回时，新指令会排队。连续给同一批单位改向时，队列保留最新目的地。界面分别显示等待原生模拟帧和持续无位移导致模拟停止。单机会话在连续 16 帧无位移且没有待处理规划或有效修复时停止推进。仍可右键下达新指令。
 
-### 分层移动和堵塞处理
+### 单位移动规则
 
-1. **加载地图**。按移动层与占地预建分层索引。大图上的 MMA 还预计算抽象图地标距离，用于引导绕障查询。
-2. **确定集结位**。点击处不可达时，从单位所在的连通区域选取邻近的分区代表点，再沿直线从点击处回查第一个可达格。编组在附近分配互不重叠、留有间隔的集结位。大图的 HPA* 和 MMA 每帧为两个单位规划。
-3. **逐段前进**。阶段点直线可达时，沿直线采样格子并跳过局部搜索。需要绕行时，在当前分区及相邻八个分区内进行局部修复，再用视线捷径缩减折线。直达和捷径都检查完整占地、斜角和坡道。接近当前段末尾时可以预取下一段。
+「单位移动规则」与「寻路算法」可以独立选择。寻路算法决定从哪里绕过地形，移动规则决定同一帧各单位怎样前进、等待或让行。
 
-| 分层避堵策略 | 适合观察的行为 |
+| 单位移动规则 | 行为 |
+| --- | --- |
+| 常规避让 | 按既有路径规则处理占格、冲突和局部修复。 |
+| SC2 风格推挤 | 大单位优先推动较小的同层单位。1 × 1 与 2 × 2 也可推动同尺寸空闲单位。点击「推挤示例」可直接体验。 |
+| PIBT 协作 | 前方单位挡路时，递归协调让行并在候选位置冲突时回退。 |
+| LaCAM 协作 | 对当前冲突做预算受限的联合状态搜索，每次协调最多迭代 24 次，再执行选出的下一帧。 |
+| 时空预约 | 按单位顺序规划未来至多八步，检查预约的位置和移动期间的扫掠。 |
+
+后三种规则优先执行合法且互不冲突的计划步。出现冲突时才启动协调，按同一模拟帧同时更新占格。LaCAM 和时空预约若在短窗口内无完整解，仍可采用已验证的下一步或等待。一条让行链耗尽预算时，其他已验证的安全移动仍可执行。这些规则使用自己的碰撞协调，切换到它们时界面会收起「分层路径修复」。
+
+### RTS 寻路与分层路径修复
+
+| RTS 寻路选项 | 粗规划与阶段细化 |
+| --- | --- |
+| A*、Dijkstra、JPS、流场 | 沿用网格查询。JPS 的候选路线还会检查坡道等实际通行边。 |
+| HPA*、MMA | 在入口图或连通区图上规划，再分段细化。阶段点直线可达时可直接生成合法格步。 |
+| HAA* | 在平坦地形上，同一移动层使用带尺寸标注的共享门户图。需要坡道通行约束时，使用带地形边检查的 HPA*。 |
+| Theta*、JPS+、CPD、CH、Subgoal Graph、LPA*、D* Lite、Anya／Polyanya 风格 | 由 HPA* 跨区规划，所选算法细化当前分区的阶段点。CH 和 Subgoal Graph 的 262,144 格上限适用于二维全图索引。RTS 的局部索引只覆盖一个分区。 |
+
+局部索引按移动层、占地边长和分区缓存，最多保留 8 个最近使用的分区配置。LPA* 和 D* Lite 可以复用同一单位、同一分区与阶段终点的搜索状态。LPA* 同时要求阶段起点相同，D* Lite 可以更新起点。Theta* 和两种区间算法的连续路径要转换为整数格步，再检查占地、斜角和坡道。局部预算耗尽或结果不适用时，切回分区内的细化流程。
+
+1. **加载地图**。预建静态通行数据和当前算法的粗层索引。大图上的 MMA 还预计算抽象图地标距离。局部细化索引按需构建，首次构建计入该阶段的耗时。
+2. **确定集结位**。点击处不可达时，分层算法从单位所在的连通区域选取邻近的分区代表点，再沿直线从点击处回查第一个可达格。编组在附近分配互不重叠、尽量留有间隔的集结位。启用分段规划且地图至少有 262,144 格时，分层编组指令每帧最多为两个单位规划粗路径。
+3. **逐段前进**。接近当前段末尾时可预取下一段。使用常规避让或 SC2 风格推挤时，可选择下表的分层路径修复方式。局部 A* 把搜索限制在当前分区及相邻八个分区内，长距离重规划回到抽象图。
+
+| 分层路径修复 | 适合观察的行为 |
 | --- | --- |
 | 自动组合 | 根据堵塞情况选择预约、短时协作、局部修复或抽象层重规划 |
 | 等待腾位 | 保留路线，等前方占位清除 |
@@ -99,9 +122,9 @@ Windows 下双击 `build/install/bin/pathlab_lab.exe`。默认浏览器会打开
 
 ### 双客户端帧同步
 
-1. 两端运行同版本的 Windows 图形版。房主在「多人帧同步」中点击「开服」，将局域网 IPv4、端口和 8 位房间码交给另一端。默认端口为 **TCP 47880**，同机双开可用 `127.0.0.1:47880`。
+1. 两端运行同一版本的 Windows 图形版。当前联机协议为 **v10**。房主在「多人帧同步」中点击「开服」，将局域网 IPv4、端口和 8 位房间码交给另一端。默认端口为 **TCP 47880**，同机双开可用 `127.0.0.1:47880`。
 2. 另一端填写连接信息并加入。两人入房后，房主点击「开始同步」，或右键下达移动指令。从房主当前的地图和单位布局起步。
-3. 单位按编号轮流分配，金色编号为本机可控单位。两端都能看到全部单位。移动、地形、建筑和己方占地调整通过同步指令提交，移动规则与避堵策略由房主切换。
+3. 单位按编号轮流分配，金色编号为本机可控单位。两端都能看到全部单位。寻路算法随初始场景下发。移动、地形、建筑和己方占地调整通过同步指令提交，房主可在局内切换移动规则和分层路径修复方式。
 
 房主按固定玩家顺序合并同一帧的输入，各端用本机引擎推进，再在下一次提交时比较状态哈希。目标速率为每秒 10 个逻辑帧，慢客户端会拖慢全局。哈希不一致时暂停并显示诊断信息。暂停画面回放时网络同步继续，点击「回到实时」可追到最新状态。
 
@@ -114,7 +137,7 @@ find_package(PathLab CONFIG REQUIRED)
 target_link_libraries(your_target PRIVATE PathLab::pathlab)
 ```
 
-仅构建库时，可关闭 `PATHLAB_BUILD_DEMO`、`PATHLAB_BUILD_LAB` 和 `BUILD_TESTING`。也可用 `add_subdirectory` 引入源码。项目附带完整的 [C 示例](examples/integrate.c) 和 [C++ 示例](examples/integrate.cpp)，包含句柄释放、搜索事件、复用索引和逐帧编组移动。
+仅构建库时，可关闭 `PATHLAB_BUILD_DEMO`、`PATHLAB_BUILD_LAB` 和 `BUILD_TESTING`。也可用 `add_subdirectory` 引入源码。C 示例演示网格查询与句柄释放。C++ 示例演示搜索事件、索引复用和逐帧编组移动。[C 示例](examples/integrate.c) · [C++ 示例](examples/integrate.cpp)
 
 ```cpp
 #include <pathlab/pathlab.hpp>
@@ -130,14 +153,38 @@ int main() {
 
 - **网格**。`Grid` 最多支持 67,108,864 格。二维 8 邻接，三维 26 邻接。轴向、平面对角线和体对角线代价分别为 10、14、17。
 - **索引和预算**。`Hierarchy` 持有地图快照，可复用并并行发起只读查询。静态障碍变化后需刷新索引。普通搜索和抽象查询分别按确定性的节点扩展数计预算，耗尽会返回独立状态。
-- **编组和占地**。C++ 可用 `Grid::with_footprint`、`Squad::command(target, ids)`、`Squad::step`。C ABI 对应 `pl_grid_with_footprint`、`pl_squad_command_selected`、`pl_squad_step`。策略可通过 `Squad::set_avoidance` 或 `pl_squad_set_avoidance` 设置。
+- **编组选项**。C++ 创建 `Squad` 时使用 `RtsOptions::algorithm` 和 `RtsOptions::movement`。C ABI 用 `pl_rts_default_options()` 取得默认配置，设置 `algorithm` 后调用 `pl_squad_create_with_options`，再用 `pl_squad_set_movement_rule` 选择移动规则。
+- **帧级接口**。C++ 用 `Squad::command(target, ids)` 和 `Squad::step()` 下达指令与推进。C ABI 对应 `pl_squad_command_selected` 和 `pl_squad_step`。运行中使用 `set_movement_rule` 切换移动规则，使用 `set_avoidance` 切换分层路径修复，两者各有对应的 C 接口。
 - **生命周期**。C++ 的 `RtsMap` 需比使用它的 `Squad` 活得更久。C ABI 的编组句柄保留内部地图对象。
-- **复现和帧同步**。使用相同引擎版本、地图、单位 ID 与输入顺序，每帧调用一次 `step`。引擎采用整数代价与稳定的队列平局顺序。计时不参与模拟决策。
+- **复现和帧同步**。使用同一构建的引擎、地图、单位 ID 与输入顺序，每帧调用一次 `step`。固定工作量预算和稳定排序决定模拟进度，计时用于性能统计。Anya／Polyanya 风格细化包含浮点几何，跨平台一致性需单独验证。已验证的双客户端场景见下方回归记录。
+
+例如，在 C++ 中组合 JPS+ 与 PIBT，并每帧推进一次。
+
+```cpp
+#include <pathlab/pathlab.hpp>
+
+int main() {
+    using namespace pathlab;
+    RtsMap map(128, 128);
+    RtsOptions options;
+    options.algorithm = RtsAlgorithm::jps_plus;
+    options.movement = RtsMovement::pibt;
+    options.incremental_hierarchy = true;
+    options.shared_unit_occupancy = true;
+    Squad squad(map, {{1, {8, 8}, Layer::ground, 0, 3},
+                      {2, {8, 14}, Layer::ground, 0, 3}}, options);
+    squad.command({100, 96}, {1, 2});
+    for (int tick = 0; tick < 200; ++tick) squad.step();
+}
+```
 
 | 启动参数 | 功能 |
 | --- | --- |
+| `--help` | 显示常用启动参数 |
+| `--serve <port>` | 在指定端口启动本机界面服务，手动打开浏览器。局域网帧同步端口在 RTS 界面中另设 |
 | `--c-example`、`--cpp-example` | 运行指定的接入示例 |
 | `--tests` | C/C++ 回归测试和基本大图测试 |
+| `--c-tests`、`--cpp-tests` | 单独运行对应语言的回归测试 |
 | `--full` | 运行完整 4096 × 4096 基准与回归 |
 | `--bench-hpa`、`--bench-mma` | 单独测量相应分层索引的内存、构建时间和粗路径查询 |
 
@@ -195,6 +242,17 @@ Start-Process .\build\install\bin\pathlab_lab.exe -ArgumentList '--bench-mma' -W
 | 路径逐段细化 | 大图编组每帧为最多两个待规划单位生成粗路径，只细化当前阶段，可预取下一段。阶段点直线可达时直接生成合法格步 | 局部绕行限定在 3 × 3 个分区内，每次局部 A* 最多扩展 128 个节点。需要长距离绕行时回到抽象层重规划 |
 | 按搜索规模选记录布局 | 最多 16,384 个节点的小图和局部窗口使用连续记录。大二维图按 32 × 32 格分页，访问到页面时才分配 | 小图减少页表访问，大图避免为从未到达的区域初始化记录。全图流场仍需要为每格提供距离和方向 |
 
+### RTS 回归记录
+
+| 场景 | 验证结果 |
+| --- | --- |
+| 128 × 128 绕墙图，3 × 3 地面单位 | 10 个新增 RTS 寻路选项均生成阶段路径，并到达指定目标。C ABI 另外覆盖了 Theta* 查询和 PIBT 移动入口。 |
+| 两个 3 × 3 单位迎面通过 | PIBT、LaCAM 和时空预约均到达各自目标，每步扫掠检查未出现重叠。启用性能时间轴前后的模拟哈希一致。 |
+| 2048 × 2048 随机图，种子 `2330439047`，16 个 3 × 3 单位 | 使用 JPS+ 细化和 PIBT，行进中远距离改向，8 种下令时机各观察后续 240 帧，模拟均继续推进。桌面版也验证了延迟上一条请求返回时，小地图的最新指令仍然生效。 |
+| 两个独立 LAN 客户端 | 以 JPS+ 和 PIBT 开局，房主先后切换 LaCAM 和时空预约。52 帧的状态与哈希一致。 |
+
+绕墙、迎面通过和 C ABI 回归可用 `ctest --test-dir build -C Release --output-on-failure` 运行。[C++ 回归](test/native.cpp) · [C 回归](test/native.c)
+
 ### 完整路径算法对照
 
 ```powershell
@@ -225,7 +283,8 @@ Start-Process .\build\install\bin\pathlab_lab.exe -ArgumentList '--full' -Wait -
 | **JPS** · Harabor、Grastien，2011。[Online Graph Pruning for Pathfinding on Grid Maps](https://ojs.aaai.org/index.php/AAAI/article/download/7994/7853) | 利用均匀网格中等价路线的对称性跳过中间格，减少堆操作。适合需要精确路径代价的二维大图。 |
 | **JPS+** · Harabor、Grastien，2014。[Improving Jump Point Search](https://www.harabor.net/data/papers/harabor-grastien-icaps14.pdf) | 把重复的跳点扫描移到静态预处理阶段，用于对照时间和额外内存。 |
 | **CPD** · Botea，2012。[Fast, Optimal Pathfinding with Compressed Path Databases](https://research.ibm.com/publications/fast-optimal-pathfinding-with-compressed-path-databases) | 压缩第一步方向，用于观测反复查询同一批目标时的低延迟查表。 |
-| **Subgoal Graph、CH** · Uras、Koenig，2018。[Understanding Subgoal Graphs by Augmenting Contraction Hierarchies](https://www.ijcai.org/proceedings/2018/209) | 分别展示如何利用网格障碍角点或收缩时产生的捷径边减少查询图规模。 |
+| **Subgoal Graph** · Uras、Koenig、Hernández，2013。[Subgoal Graphs for Optimal Pathfinding in Eight-Neighbor Grids](https://doi.org/10.1609/icaps.v23i1.13568) | 用障碍角点和保持八方向最短距离的边压缩网格查询，适合在二维地图与 RTS 分区中对照。 |
+| **CH** · Geisberger、Sanders、Schultes、Delling，2008。[Contraction Hierarchies: Faster and Simpler Hierarchical Routing in Road Networks](https://publikationen.bibliothek.kit.edu/en/1000015090) | 收缩节点时用见证搜索判断是否需要捷径，查询后展开捷径得到实际格步。另有两种方法在网格上预计算与查询的比较。[Subgoal Graph 与 CH 对比](https://www.ijcai.org/proceedings/2018/209) |
 | **HPA\*** · Botea、Müller、Schaeffer，2004。[Near Optimal Hierarchical Path-Finding（作者存档）](https://drive.google.com/file/d/1xsFg9THpG_T65OsRHsp6R5PFi9phIPdT/view?usp=drive_link) · [作者论文列表](https://sites.google.com/ualberta.ca/jonathanschaeffer/publications/artificial-intelligence) | 缓存分区入口之间的局部代价，反复查询时可在小得多的抽象图上规划。RTS 再逐段调用局部细化。 |
 | **MMA** · Sturtevant，2007。[Memory-Efficient Abstractions for Pathfinding](https://sites.ualberta.ca/~nathanst/papers/mmabstraction.pdf) | 用每个分区内的连通区域代表点压缩抽象图。节点更少适合大地图反复查询，选定的跨区口会影响绕行长度。 |
 | **ALT** · Goldberg、Harrelson，2005。[Computing the Shortest Path: A* Search Meets Graph Theory](https://www.microsoft.com/en-us/research/wp-content/uploads/2005/01/soda05.pdf) | 大型 RTS 地图的 MMA 索引预计算地标距离，用三角不等式引导搜索绕墙。地标计算放在地图加载期，可供多次指令复用。 |
@@ -238,14 +297,14 @@ Start-Process .\build\install\bin\pathlab_lab.exe -ArgumentList '--full' -Wait -
 
 | 方法和文献 | 对 PathLab 的启发或对照价值 |
 | --- | --- |
-| **WHCA\*** · Silver，2005。[Cooperative Pathfinding](https://ojs.aaai.org/index.php/AIIDE/article/view/18726) | 参考时空预约和短窗口思想。PathLab 把等待和预约集中在跨区窄口，并提供固定四步的局部预测。 |
-| **PIBT** · Okumura、Machida、Défago、Tamura，2019。[Priority Inheritance with Backtracking for Iterative Multi-agent Path Finding](https://ijcai.org/proceedings/2019/76) | 让阻挡前进的单位暂时继承优先级，并在候选移动冲突时回退。实验版还检查方形占地的移动扫掠。 |
-| **LaCAM** · Okumura，2023。[LaCAM: Search-Based Algorithm for Quick Multi-Agent Pathfinding](https://ojs.aaai.org/index.php/AAAI/article/view/26377) | 惰性展开下一帧的联合位置约束，用于对照逐步避让在可行性和搜索开销上的差异。 |
+| **WHCA\*** · Silver，2005。[Cooperative Pathfinding](https://ojs.aaai.org/index.php/AIIDE/article/view/18726) | 参考时空预约和短窗口思想。分层路径修复提供窄口预约和四步预测，独立的 RTS 时空预约规则最多向前规划八步。 |
+| **PIBT** · Okumura、Machida、Défago、Tamura，2019。[Priority Inheritance with Backtracking for Iterative Multi-agent Path Finding](https://ijcai.org/proceedings/2019/76) | 让阻挡前进的单位暂时继承优先级，并在候选移动冲突时回退。RTS 只在需要协作时计算候选，并检查方形占地的移动扫掠。 |
+| **LaCAM** · Okumura，2023。[LaCAM: Search-Based Algorithm for Quick Multi-Agent Pathfinding](https://ojs.aaai.org/index.php/AAAI/article/view/26377) | 惰性展开下一帧的联合位置约束。RTS 给搜索固定的工作量预算，再取经过验证的下一步应用到当前帧。 |
 | **LA-MAPF** · Li 等，2019。[Multi-Agent Path Finding for Large Agents](https://cdn.aaai.org/ojs/4756/4756-13-7795-1-10-20190707.pdf) | 说明多格单位需要处理形状重叠。PathLab 检查完整方形占地和移动中的扫掠相交，可对照论文的多约束搜索器。 |
 | **RHCR** · Li 等，2021。[Lifelong Multi-Agent Path Finding in Large-Scale Warehouses](https://arxiv.org/abs/2005.07371) | 为持续接收移动指令时的滚动窗口调度提供对照。可用于比较不同查看窗口对运算开销和通行率的影响。 |
-| **HAA\*** · Harabor、Botea，2008。[Hierarchical Path Planning for Multi-Size Agents in Heterogeneous Environments](https://www.harabor.net/data/papers/harabor-botea-cig08.pdf) | 二维实验共用门户拓扑并为边添加尺寸通行标注，可与 RTS 按移动层和占地分别建索引对照。 |
+| **HAA\*** · Harabor、Botea，2008。[Hierarchical Path Planning for Multi-Size Agents in Heterogeneous Environments](https://www.harabor.net/data/papers/harabor-botea-cig08.pdf) | 二维实验与平坦地形 RTS 均可用带尺寸标注的共享门户图，让同层的不同占地尺寸共用拓扑。 |
 | **MRA\*** · Du、Islam、Likhachev，2020。[Multi-Resolution A*](https://cdn.aaai.org/ojs/18532/18532-77-22048-1-2-20210717.pdf) | 通过并行考虑多种分辨率来应对窄路与开阔区。可用于对照固定分区的 HPA* 和 MMA 在不同地图上的路径质量与开销。 |
-| **LPA\*、D\* Lite** · Koenig、Likhachev，2002。[D* Lite](https://publications.ri.cmu.edu/d-lite) | 复用搜索队列和代价以修补局部地形变化，D* Lite 支持在同一查询中移动起点。 |
+| **LPA\*、D\* Lite** · Koenig、Likhachev、Furcy，2004。Koenig、Likhachev，2002。[Lifelong Planning A*](https://www.sciencedirect.com/science/article/pii/S000437020300225X) · [D* Lite](https://publications.ri.cmu.edu/d-lite) | 复用搜索队列和代价以修补局部地形变化。D* Lite 也可以在同一 RTS 阶段终点下移动起点。 |
 | **ORCA** · van den Berg、Guy、Lin、Manocha，2011。[Reciprocal n-body Collision Avoidance](https://gamma.cs.unc.edu/ORCA/publications/ORCA.pdf#page=1) | 用连续速度选择来避让，适合对照更平滑的连续运动方案。PathLab 当前用整数占格、预约与扫掠检测维持确定性。 |
 
 ### 游戏操作与导航资料
