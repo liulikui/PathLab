@@ -210,6 +210,12 @@ int pl_squad_set_movement_rule(pl_squad* squad, pl_rts_movement movement) {
         return 1;
     });
 }
+int pl_squad_set_avoidance(pl_squad* squad, pl_rts_avoidance avoidance) {
+    return guarded(0, [&] {
+        checked(squad).value.set_avoidance(static_cast<pl::RtsAvoidance>(avoidance));
+        return 1;
+    });
+}
 int pl_squad_set_unit_footprint(pl_squad* squad, int32_t unit_id, int32_t side) {
     return guarded(0, [&] {
         if (!checked(squad).value.set_unit_footprint(unit_id, side)) {

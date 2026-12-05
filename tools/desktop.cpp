@@ -208,7 +208,8 @@ void serve_lan(SOCKET client, const std::shared_ptr<LockstepRoom>& room) {
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
     Request request;
     if (!read_request(client, request) || request.method != "POST" || !request.app_header ||
-        !request.origin.empty() || request.path.rfind("/sync/", 0) != 0 || request.body.size() > 16384) {
+        !request.origin.empty() || request.path.rfind("/sync/", 0) != 0 ||
+        (request.path != "/sync/start" && request.body.size() > 16384)) {
         return respond(client, "403 Forbidden", json, "{\"error\":\"无效的联机请求\"}");
     }
     const auto reply = room->request(std::string_view(request.path).substr(6), request.body);
@@ -223,12 +224,13 @@ struct HttpHandle {
 SyncReply forward_peer(std::string_view path, const std::string& body) {
     const auto first = path.find('/');
     const auto second = first == path.npos ? path.npos : path.find('/', first + 1);
-    if (second == path.npos || body.size() > 16384) return {400, false, "{\"error\":\"无效的联机地址或指令\"}"};
+    if (second == path.npos) return {400, false, "{\"error\":\"无效的联机地址或指令\"}"};
     const std::string ip(path.substr(0, first));
     unsigned short port;
     const auto route = path.substr(second + 1);
     in_addr address{};
-    if (InetPtonA(AF_INET, ip.c_str(), &address) != 1 || !read_port(path.substr(first + 1, second - first - 1), port) ||
+    if ((route != "start" && body.size() > 16384) ||
+        InetPtonA(AF_INET, ip.c_str(), &address) != 1 || !read_port(path.substr(first + 1, second - first - 1), port) ||
         (route != "join" && route != "map" && route != "start" && route != "frame" && route != "status" && route != "leave")) {
         return {400, false, "{\"error\":\"请输入有效的 IPv4 地址和端口\"}"};
     }

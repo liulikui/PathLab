@@ -14,7 +14,7 @@ using Clock = std::chrono::steady_clock;
 using Action = std::array<int, 5>;
 
 namespace {
-constexpr int version = 1;
+constexpr int version = 7;
 constexpr int max_players = 4;
 constexpr auto frame_interval = std::chrono::milliseconds(100);
 
@@ -91,7 +91,8 @@ struct LockstepRoom::State {
         if (kind == 1) return x >= 0 && x < width * height && (y == 0 || y == 1);
         if (kind == 2) return x >= 0 && x < width * height && y >= 0 && y <= 15;
         if (kind == 3) return x >= 1 && x <= units && owns(x) && y >= 1 && y <= 7;
-        return kind == 4 && seat == 0 && x == 0 && (y == 0 || y == 1);
+        if (seat != 0 || x != 0) return false;
+        return (kind == 4 && y >= 0 && y <= 1) || (kind == 5 && y >= 0 && y <= 5);
     }
 };
 
@@ -148,6 +149,21 @@ SyncReply LockstepRoom::request(std::string_view route, const std::string& body)
     if (route == "start") {
         if (player != s.players.begin() || s.started || s.players.size() < 2) {
             return error(409, "至少两名客户端加入后，由房主开始同步");
+        }
+        input >> std::ws;
+        if (input.peek() != std::char_traits<char>::eof()) {
+            try {
+                const auto offset = static_cast<std::size_t>(input.tellg());
+                std::string scenario = body.substr(offset);
+                std::istringstream seed(scenario);
+                std::ostringstream output;
+                RtsSession validation(seed, output);
+                if (validation.width() != s.width || validation.height() != s.height ||
+                    validation.unit_count() != s.units) return error(400, "房间地图或单位数量已改变");
+                s.scenario = std::move(scenario);
+            } catch (const std::exception&) {
+                return error(400, "练习场景无法用作联机起点");
+            }
         }
         s.started = true;
         s.due = now;

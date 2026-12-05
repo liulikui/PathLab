@@ -212,6 +212,7 @@ void Demo::json_frame(const Squad& squad) {
         output_ << ",\"target\":";
         if (state.target) json_point(*state.target);
         else output_ << "null";
+        if (state.target_redirected) output_ << ",\"targetRedirected\":true";
         output_ << ",\"path\":";
         output_ << '[';
         for (std::size_t i = 0; i < std::min<std::size_t>(8, state.path.size()); ++i) {
@@ -355,7 +356,7 @@ void Demo::rts_demo(int width, int height, bool interactive, bool large, bool ex
             moved |= cell != before[i];
             reached &= !state.target || (state.goal && grid.id(*state.goal) == cell);
         }
-        idle = moved ? 0 : idle + 1;
+        idle = moved || squad.has_pending_work() ? 0 : idle + 1;
         const bool done = (edit == edits.end() && move == moves.end() && change == changes.end() && (reached || idle >= 8)) ||
                           tick + 1 == last + allowance;
         if (tick < replay_limit || done) {
@@ -435,6 +436,10 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     if (input.peek() != std::char_traits<char>::eof()) {
         setup.options.movement = static_cast<RtsMovement>(io.read(0, 1));
     }
+    input >> std::ws;
+    if (input.peek() != std::char_traits<char>::eof()) {
+        setup.options.avoidance = static_cast<RtsAvoidance>(io.read(0, 5));
+    }
     state_ = std::make_unique<State>(std::move(setup));
     output << "{\"frames\":[";
     io.json_frame(state_->squad);
@@ -452,14 +457,15 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     auto& [map, squad, idle] = *state_;
     const auto& grid = map->grid();
     const int steps = io.read(0, 4), count = io.read(0, 20000);
+    const auto revision = map->revision();
     struct Action { int type, id, value; };
     std::vector<Action> actions;
     for (int i = 0; i < count; ++i) {
-        const auto type = io.read(0, 4);
+        const auto type = io.read(0, 5);
         const auto id = type == 0 ? grid.id(io.read_point(grid)) :
             type == 3 ? io.read(1, static_cast<int>(squad.units().size())) : io.read(0, grid.size() - 1);
         const auto value = type == 0 ? io.read(1, (1 << squad.units().size()) - 1) :
-            type == 1 || type == 4 ? io.read(0, 1) : type == 2 ? io.read(0, 15) : io.read(1, 7);
+            type == 1 || type == 4 ? io.read(0, 1) : type == 5 ? io.read(0, 5) : type == 2 ? io.read(0, 15) : io.read(1, 7);
         actions.push_back({type, id, value});
     }
     std::vector<std::size_t> rejected;
@@ -485,10 +491,13 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
             else Demo::edit_building(*map, {0, id, value != 0});
         } else if (type == 4) {
             squad.set_movement_rule(static_cast<RtsMovement>(value));
+        } else if (type == 5) {
+            squad.set_avoidance(static_cast<RtsAvoidance>(value));
         } else if (type == 2 ? !Demo::change_rts_tile(*map, squad, id, value) : !squad.set_unit_footprint(id, value)) {
             rejected.push_back(i);
         }
     }
+    if (map->revision() != revision) squad.prepare_navigation();
     if (actions.size() > rejected.size()) idle = 0;
     output << "{\"frames\":[";
     io.json_frame(squad);
@@ -499,7 +508,7 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
         const auto moved = std::any_of(squad.units().begin(), squad.units().end(), [&](const auto& state) {
             return before[state.unit.id - 1] != grid.id(state.unit.position);
         });
-        idle = moved ? 0 : std::min(16u, idle + 1);
+        idle = moved || squad.has_pending_work() ? 0 : std::min(16u, idle + 1);
         output << ',';
         io.json_frame(squad);
     }

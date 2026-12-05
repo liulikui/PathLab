@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -128,6 +129,9 @@ public:
     // Owns a snapshot. Rebuild after editing static obstacles.
     Hierarchy(const Grid& grid, Abstraction method, int sector_size = 32);
     Hierarchy(const Grid& grid, Abstraction method, const HierarchyOptions& options);
+    // An optional movement graph with the same cell IDs adds terrain edge restrictions.
+    Hierarchy(const Grid& grid, Abstraction method, const HierarchyOptions& options,
+              std::shared_ptr<const Graph> movement);
     ~Hierarchy();
     Hierarchy(Hierarchy&&) noexcept;
     Hierarchy& operator=(Hierarchy&&) noexcept;
@@ -136,9 +140,15 @@ public:
     SearchResult find(Point start, Point goal, std::uint64_t max_abstract_expansions = 0,
                       const std::function<void(const Event&)>& on_event = {}) const;
     HierarchyPlan plan(Point start, Point goal, std::uint64_t budget = 0) const;
+    HierarchyPlan plan_avoiding(Point start, Point goal, std::uint64_t budget,
+                               const std::function<bool(Point, Point)>& crossing_allowed) const;
     SearchResult refine(Point from, Point to) const;
 
 private:
+    friend class Squad;
+    void prepare_mma_landmarks();
+    bool connected(Point from, Point to) const;
+    std::optional<Point> project_reachable(Point from, Point target) const;
     struct Implementation;
     std::unique_ptr<Implementation> impl_;
 };
@@ -150,6 +160,7 @@ struct Tile {
 };
 enum class RtsAlgorithm { astar, dijkstra, jps, flow, hpa, mma, sc2 }; // sc2 is a legacy preset.
 enum class RtsMovement { avoid, sc2_push };
+enum class RtsAvoidance { adaptive, wait, reserve, local, abstract, cooperative };
 struct RtsOptions {
     RtsAlgorithm algorithm = RtsAlgorithm::astar;
     HierarchyOptions hierarchy{};
@@ -158,6 +169,7 @@ struct RtsOptions {
     bool shared_unit_occupancy = false;
     bool profile_timeline = false;
     RtsMovement movement = RtsMovement::avoid;
+    RtsAvoidance avoidance = RtsAvoidance::adaptive;
 };
 
 class RtsMap {
@@ -214,6 +226,8 @@ struct UnitState {
     std::vector<ProfileSample> profile_timeline;
     std::optional<std::int32_t> pushed_by;
     bool segment_blocked = false;
+    bool direct_segments = false;
+    bool target_redirected = false;
 };
 
 class Squad {
@@ -225,11 +239,16 @@ public:
     void step();
     bool set_unit_footprint(std::int32_t id, int side);
     void set_movement_rule(RtsMovement movement);
+    void set_avoidance(RtsAvoidance avoidance);
     std::uint64_t tick() const noexcept { return tick_; }
     // Hashes deterministic simulation state, excluding profiling and derived indexes.
     std::uint64_t state_hash() const noexcept;
     const std::vector<UnitState>& units() const noexcept { return units_; }
     void clear_profile_timeline() noexcept;
+    bool has_pending_repairs() const noexcept;
+    bool has_pending_work() const noexcept;
+    // Refreshes the static indexes after a batch of map edits.
+    void prepare_navigation();
 
 private:
     const RtsMap& map_;
@@ -238,11 +257,31 @@ private:
     std::size_t occupancy_group(Layer layer) const noexcept;
     std::unique_ptr<Graph> movement_graph(const UnitState& state, const UnitState* yielding = nullptr) const;
     bool try_push(std::size_t index, const std::vector<Point>& previous);
+    void schedule_plan(const std::vector<std::int32_t>& selected_ids);
+    void reset_route(UnitState& state);
+    bool staged_planning() const noexcept;
     void plan(const std::vector<std::int32_t>& selected_ids);
-    void refine(UnitState& state, const Graph& graph);
-    void prefetch_segment();
+    bool hierarchical() const noexcept;
+    void refine(UnitState& state, const Graph& clearance);
+    void repair_segment(UnitState& state, const Graph& live, const Graph& terrain);
+    bool cooperative_step(UnitState& state, const Graph& live, const Graph& terrain);
+    bool reserve_passage(UnitState& state, const Graph& terrain);
+    SearchResult segment_route(UnitState& state, Point from, Point goal, const Graph& clearance, bool prefetch = false);
+    void prefetch_segment(UnitState& state, const Graph& terrain);
     void recover_formation();
     std::map<std::pair<Layer, int>, std::unique_ptr<Hierarchy>> indexes_;
+    std::vector<std::int32_t> pending_plans_;
+    struct Repair {
+        std::uint64_t blocked_since = 0, next_attempt = 0, nearby_occupancy = 0;
+    };
+    std::map<std::int32_t, Repair> repairs_;
+    struct Reservation { std::int32_t owner; std::uint64_t expires; Point entrance, exit; };
+    using Passage = std::tuple<std::size_t, int, int>;
+    struct PassageWait { std::uint64_t since, last_seen; };
+    std::map<Passage, Reservation> reservations_;
+    std::map<Passage, std::map<std::int32_t, PassageWait>> passage_waiters_;
+    std::uint64_t repair_work_ = 0;
+    bool abstract_repair_used_ = false;
     std::uint64_t index_revision_ = 0;
     std::uint64_t tick_ = 0, command_revision_ = 0;
     unsigned idle_steps_ = 0;

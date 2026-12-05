@@ -73,6 +73,21 @@ struct Later {
     }
 };
 
+using Frontier = std::priority_queue<Entry, std::vector<Entry>, Later>;
+
+template<class Heuristic>
+void expand_neighbors(const Edges& edges, Entry at, SearchState& records, Frontier& frontier,
+                      const Heuristic& heuristic, const std::function<void(const Event&)>& report) {
+    for (const auto edge : edges) {
+        if (edge.cost >= infinite_cost - at.cost) continue;
+        const auto cost = at.cost + edge.cost;
+        if (cost >= records.get(edge.cell).cost) continue;
+        records.put(edge.cell, {cost, at.cell});
+        frontier.push({edge.cell, cost, heuristic(edge.cell)});
+        if (report) report({EventType::discover, edge.cell, at.cell, cost});
+    }
+}
+
 int sign(int value) { return (value > 0) - (value < 0); }
 
 } // namespace
@@ -200,7 +215,7 @@ SearchResult search(const Graph& graph, Point start, Point goal, const SearchOpt
     std::optional<detail::JumpSearch> jump;
     if (algorithm == Algorithm::jps) jump.emplace(*grid, end, result.stats, report, options.trace_scans);
     const bool informed = algorithm == Algorithm::astar || algorithm == Algorithm::jps;
-    std::priority_queue<Entry, std::vector<Entry>, Later> frontier;
+    Frontier frontier;
     frontier.push({root, 0, informed ? graph.estimate(root, end) : 0});
     state.put(root, {0, no_cell});
     if (report) report({EventType::discover, root, no_cell, 0});
@@ -219,14 +234,8 @@ SearchResult search(const Graph& graph, Point start, Point goal, const SearchOpt
         if (report) report({EventType::expand, entry.cell, no_cell, entry.cost});
         if (!flow && entry.cell == end) break;
         const auto edges = jump ? jump->edges(entry.cell, record.parent) : graph.neighbors(entry.cell);
-        for (const auto edge : edges) {
-            if (edge.cost >= infinite_cost - record.cost) continue;
-            const auto cost = record.cost + edge.cost;
-            if (cost >= state.get(edge.cell).cost) continue;
-            state.put(edge.cell, {cost, entry.cell});
-            frontier.push({edge.cell, cost, informed ? graph.estimate(edge.cell, end) : 0});
-            if (report) report({EventType::discover, edge.cell, entry.cell, cost});
-        }
+        expand_neighbors(edges, entry, state, frontier,
+                         [&](Cell cell) { return informed ? graph.estimate(cell, end) : 0; }, report);
     }
     if (graph.open(end) && state.get(end).cost != infinite_cost) {
         result.status = SearchStatus::found;

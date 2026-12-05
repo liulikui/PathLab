@@ -14,7 +14,7 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-void check_path(const Grid& grid, const SearchResult& result) {
+void check_path(const Graph& grid, const SearchResult& result) {
     Cost cost = 0;
     for (std::size_t i = 1; i < result.path.size(); ++i) {
         const auto edges = grid.neighbors(grid.id(result.path[i - 1]));
@@ -222,12 +222,12 @@ void incremental_test() {
             require(state.path.empty() && state.waypoints.size() > 1, "Command refined the complete path");
         }
         units.step();
-        std::uint64_t refined = 0;
-        for (const auto& state : units.units()) {
-            const auto call = state.performance.find("Hierarchy::refine");
-            if (call != state.performance.end()) refined += call->second.calls;
-        }
-        require(refined == 1, "First tick should refine at most one segment");
+        require(std::all_of(units.units().begin(), units.units().end(), [](const auto& state) {
+            return state.next_waypoint == 1;
+        }), "Both units should prepare their first segment on the first tick");
+        require(map.grid().id(units.units()[0].unit.position) != map.grid().id({2, 5}) &&
+                map.grid().id(units.units()[1].unit.position) != map.grid().id({2, 8}),
+                "Queueing serialized the first steps of an unobstructed group");
         for (int i = 0; i < 96; ++i) {
             units.step();
             require(map.grid().id(units.units()[0].unit.position) != map.grid().id(units.units()[1].unit.position),
@@ -238,6 +238,151 @@ void incremental_test() {
         }
     }
 }
+
+void large_rts_direct_test() {
+    RtsMap map(512, 512);
+    RtsOptions options;
+    options.algorithm = RtsAlgorithm::mma;
+    options.incremental_hierarchy = true;
+    options.hierarchy.sector_size = 8;
+    Squad group(map, {{1, {8, 8}, Layer::ground, 0, 3}}, options);
+    group.command({492, 492});
+    const auto& state = group.units().front();
+    require(state.path.empty() && !state.waypoints.empty() &&
+            state.performance.count("Hierarchy::build") == 0, "Large clear route built a full index");
+    for (int i = 0; i < 1500 && (state.unit.position.x != 492 || state.unit.position.y != 492); ++i) {
+        group.step();
+    }
+    require(state.unit.position.x == 492 && state.unit.position.y == 492, "Clear segmented route did not arrive");
+    map.set_tile({478, 478}, {0, false, true, false});
+    group.command({470, 470});
+    require(state.performance.count("Hierarchy::plan") && !state.performance.count("Hierarchy::build"),
+            "Blocked straight route did not use the refreshed MMA index");
+}
+
+void large_formation_projection_test() {
+    const Point target{1900, 600};
+    for (const auto algorithm : {RtsAlgorithm::hpa, RtsAlgorithm::mma}) {
+        RtsMap map(2048, 2048);
+        for (int y = 0; y < map.grid().height(); ++y) map.set_tile({1024, y}, {0, false, true, false});
+        if (algorithm == RtsAlgorithm::mma) map.set_tile(target, {0, false, true, false});
+        std::vector<Unit> units;
+        for (int i = 0; i < 16; ++i) units.push_back({i + 1, {900 + 4 * (i % 4), 598 + 4 * (i / 4)}, Layer::ground, 0, 3});
+        RtsOptions options;
+        options.algorithm = algorithm;
+        options.incremental_hierarchy = true;
+        options.hierarchy.sector_size = 32;
+        options.shared_unit_occupancy = true;
+        Squad squad(map, units, options);
+        options.profile_timeline = true;
+        Squad replay(map, units, options);
+        squad.command(target);
+        replay.command(target);
+        require(squad.has_pending_work() && !squad.units()[0].goal, "Group command planned before stepping");
+        for (int tick = 1; tick <= 8; ++tick) {
+            squad.step();
+            replay.step();
+            require(squad.state_hash() == replay.state_hash(), "Staged group planning changed lockstep results");
+            const auto assigned = std::count_if(squad.units().begin(), squad.units().end(), [](const auto& state) { return state.goal.has_value(); });
+            require(assigned == 2 * tick, "Group planning did not assign two reachable slots per tick");
+        }
+        std::set<Cell> claimed;
+        for (const auto& state : squad.units()) {
+            require(state.goal->x < 1023 && state.target_redirected && state.performance.count("Hierarchy::reachable slot"),
+                    "A slot was assigned beyond the wall");
+            require(!state.performance.count("search / reachable flow") && !state.performance.count("Hierarchy::build"),
+                    "A move command triggered a full-map pass");
+            for (const auto cell : map.footprint_cells_side(*state.goal, 3)) {
+                require(claimed.insert(cell).second, "Projected formation assigned overlapping destinations");
+            }
+        }
+        for (int tick = 0; tick < 380; ++tick) squad.step();
+        for (const auto& state : squad.units()) {
+            require(state.goal && map.grid().id(state.unit.position) == map.grid().id(*state.goal),
+                    algorithm == RtsAlgorithm::hpa ? "HPA projected formation stalled" : "MMA projected formation stalled");
+            require(!state.performance.count("search / A* fallback"), "Projected movement used whole-map A*");
+        }
+        for (int y = 1200; y <= 1280; ++y) map.set_tile({1024, y}, {});
+        if (algorithm == RtsAlgorithm::mma) map.set_tile(target, {});
+        squad.prepare_navigation();
+        squad.command(target);
+        for (int i = 0; i < 8; ++i) squad.step();
+        for (const auto& state : squad.units()) {
+            require(state.goal && state.goal->x > 1024 && !state.target_redirected,
+                    "A newly opened gap did not restore routes across the wall");
+        }
+    }
+}
+
+void hierarchical_avoidance_test() {
+    const Point goal{95, 24};
+    for (const auto algorithm : {RtsAlgorithm::mma, RtsAlgorithm::hpa}) {
+        RtsMap map(128, 64);
+        for (int y = 0; y < 64; ++y) {
+            if (y < 23 || y > 25) map.set_tile({32, y}, {0, false, true, false});
+        }
+        const std::vector<Unit> units{{1, {27, 24}, Layer::ground, 0, 3},
+                                      {2, {32, 24}, Layer::ground, 0, 3}};
+        RtsOptions options;
+        options.algorithm = algorithm;
+        options.incremental_hierarchy = true;
+        options.hierarchy.sector_size = 8;
+        options.shared_unit_occupancy = true;
+        for (const auto strategy : {RtsAvoidance::wait, RtsAvoidance::reserve, RtsAvoidance::local,
+                                    RtsAvoidance::abstract, RtsAvoidance::cooperative, RtsAvoidance::adaptive}) {
+            options.avoidance = strategy;
+            Squad blocked(map, units, options), replay(map, units, options);
+            blocked.command(goal, {1});
+            replay.command(goal, {1});
+            for (int i = 0; i < 30; ++i) {
+                blocked.step();
+                replay.step();
+                require(blocked.state_hash() == replay.state_hash(), "Avoidance changed deterministic replay");
+                require(blocked.units()[0].unit.position.x < 31, "3x3 unit crossed a blocked passage");
+            }
+            blocked.command({44, 34}, {2});
+            for (int i = 0; i < 140; ++i) blocked.step();
+            require(blocked.units()[0].unit.position.x > 48, "Follower stalled after the passage cleared");
+            for (const auto& unit : blocked.units()) {
+                require(!unit.performance.count("search / blocked segment repair") &&
+                        !unit.performance.count("search / A* fallback") &&
+                        !unit.performance.count("search / reachable flow"), "Hierarchy called a full-grid search during repair");
+                if (strategy == RtsAvoidance::wait || strategy == RtsAvoidance::reserve) {
+                    require(!unit.performance.count("search / local stage repair") &&
+                            !unit.performance.count("Hierarchy::replan around blockage"), "A search-free strategy replanned");
+                }
+            }
+        }
+
+        for (int y = 43; y <= 45; ++y) map.set_tile({32, y}, {});
+        options.avoidance = RtsAvoidance::abstract;
+        Squad detour(map, units, options);
+        detour.command(goal, {1});
+        for (int i = 0; i < 180; ++i) detour.step();
+        const auto& mover = detour.units()[0];
+        require(map.grid().id(mover.unit.position) == map.grid().id(goal), "Abstract repair did not use the alternate passage");
+        require(mover.performance.count("Hierarchy::replan around blockage") &&
+                !mover.performance.count("search / local stage repair"), "Abstract strategy used the wrong repair path");
+
+        RtsMap local(64, 32);
+        options.avoidance = RtsAvoidance::local;
+        Squad splice(local, {{1, {8, 12}, Layer::ground, 0, 3}, {2, {13, 12}, Layer::ground, 0, 3}}, options);
+        splice.command({50, 12}, {1});
+        for (int i = 0; i < 100; ++i) splice.step();
+        require(splice.units()[0].unit.position.x == 50, "Local repair did not reconnect to the staged route");
+        require(splice.units()[0].performance.count("search / local stage repair") &&
+                !splice.units()[0].performance.count("Hierarchy::replan around blockage"), "Local strategy escaped the local planner");
+
+        RtsMap heights(24, 16);
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 12; x <= 14; ++x) heights.set_tile({x, y}, {1, y == 12 && x != 13, false, false});
+        }
+        const auto across = heights.route({2, 4}, {22, 4}, Layer::ground, 0, options);
+        require(across.status == SearchStatus::found, "The hierarchy ignored the ramp connections");
+        check_path(*heights.graph(), across);
+    }
+}
+
 
 void segment_prefetch_test() {
     RtsMap map(128, 16);
@@ -254,17 +399,63 @@ void segment_prefetch_test() {
         const auto& unit = group.units().front();
         if (!unit.profile_timeline.empty() && unit.profile_timeline.back().tick == group.tick()) {
             std::uint64_t segments = 0;
+            bool checked_straight = false;
+            bool refined = false;
             for (const auto& call : unit.profile_timeline.back().calls) {
                 const auto& name = unit.profile_apis.at(call.api);
                 if (name == "Hierarchy::prefetch") prefetched = true;
+                if (name == "Hierarchy::straight stage") checked_straight = true;
+                if (name == "Hierarchy::refine") refined = true;
                 if (name == "Hierarchy::prefetch" || name == "Hierarchy::refine") segments += call.total.calls;
             }
+            if (checked_straight && !refined) ++segments;
             require(segments <= 1, "Prefetch exceeded the per-tick segment budget");
         }
         group.clear_profile_timeline();
     }
     require(prefetched, "MMA did not prefetch a segment");
     require(group.units().front().unit.position.x == 123, "Prefetch unit did not arrive");
+}
+
+void hierarchical_straight_stage_test() {
+    const Point start{6, 8}, target{27, 17};
+    for (const auto algorithm : {RtsAlgorithm::hpa, RtsAlgorithm::mma}) {
+        RtsMap map(128, 128);
+        map.set_tile({12, 28}, {0, false, true, false});
+        RtsOptions options;
+        options.algorithm = algorithm;
+        options.hierarchy.sector_size = 32;
+        options.incremental_hierarchy = true;
+        const std::vector<Unit> units{{1, start, Layer::ground, 0, 3}};
+        Squad direct(map, units, options);
+        direct.command(target);
+        for (int tick = 0; tick < target.x - start.x; ++tick) {
+            direct.step();
+            const auto p = direct.units()[0].unit.position;
+            const auto cross = (p.x - start.x) * (target.y - start.y) - (p.y - start.y) * (target.x - start.x);
+            require(p.x == start.x + tick + 1 && 2 * std::abs(cross) <= target.x - start.x,
+                    "A clear stage deviated from the straight ray");
+        }
+        const auto& completed = direct.units()[0];
+        require(completed.unit.position.y == target.y && completed.performance.count("Hierarchy::straight stage") &&
+                !completed.performance.count("Hierarchy::refine"), "Clear stage invoked local search");
+
+        map.set_tile({16, 12}, {0, false, true, false});
+        const auto terrain = map.graph(Layer::ground, 0, {}, 3);
+        Squad detour(map, units, options);
+        detour.command(target);
+        for (int tick = 0; tick < 80; ++tick) {
+            const auto from = terrain->id(detour.units()[0].unit.position);
+            detour.step();
+            const auto to = terrain->id(detour.units()[0].unit.position);
+            const auto edges = terrain->neighbors(from);
+            require(from == to || std::any_of(edges.begin(), edges.end(), [to](Edge edge) { return edge.cell == to; }),
+                    "Smoothed path cut through a blocked footprint or corner");
+        }
+        const auto& arrived = detour.units()[0];
+        require(terrain->id(arrived.unit.position) == terrain->id(target) && arrived.performance.count("Hierarchy::refine"),
+                "Blocked straight stage did not fall back to local refinement");
+    }
 }
 
 void sc2_push_test() {
@@ -353,6 +544,10 @@ void lockstep_hash_test() {
             b.set_tile({13, 5}, {0, false, true, true});
             first.command({21, 10}, {2});
             second.command({21, 10}, {2});
+        }
+        if (i == 10) {
+            first.set_avoidance(RtsAvoidance::cooperative);
+            second.set_avoidance(RtsAvoidance::cooperative);
         }
         first.step();
         second.step();
@@ -540,7 +735,11 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         mixed_formation_test();
         wide_formation_recovery_test();
         incremental_test();
+        large_rts_direct_test();
+        large_formation_projection_test();
+        hierarchical_avoidance_test();
         segment_prefetch_test();
+        hierarchical_straight_stage_test();
         sc2_push_test();
         lockstep_hash_test();
         rts_tests();

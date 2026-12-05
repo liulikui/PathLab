@@ -1,7 +1,7 @@
 import { MapGrid, TileMap } from './map-model.js';
 import { encodeRtsScenario } from './native.js';
 
-const protocol = 1;
+const protocol = 7;
 const algorithms = ['astar', 'dijkstra', 'jps', 'flow', 'hpa', 'mma'];
 
 async function post(path, body, binary = false, keepalive = false) {
@@ -35,7 +35,8 @@ export async function joinRoom(endpoint, code) {
 const peerPath = (peer, verb) => '/api/sync/peer/' + peer.ip + '/' + peer.port + '/' + verb;
 export const roomMap = peer => post(peerPath(peer, 'map'), peer.token, true);
 export const roomStatus = peer => post(peerPath(peer, 'status'), peer.token);
-export const startRoom = peer => post(peerPath(peer, 'start'), peer.token);
+export const startRoom = (peer, scenario) => post(peerPath(peer, 'start'), scenario ?
+  new Blob([peer.token, ' ', encodeRtsScenario(scenario)], { type: 'application/octet-stream' }) : peer.token);
 export const leaveRoom = peer => post(peerPath(peer, 'leave'), peer.token, false, true).catch(() => {});
 
 export function submitFrame(peer, frame, hash, actions) {
@@ -59,7 +60,7 @@ export function decodeRoomMap(buffer) {
   }
   const [width, height, gx, gy, gz] = decoder.decode(data.subarray(0, headerEnd)).split(' ').map(Number);
   const end = headerEnd + 1 + width * height;
-  if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096 && !(n & (n - 1))) ||
+  if (![width, height].every(n => Number.isInteger(n) && n >= 128 && n <= 4096 && !(n & (n - 1))) ||
       gx < 0 || gx >= width || gy < 0 || gy >= height || gz !== 0 || end >= data.length) throw Error('联机地图无效');
   const values = decoder.decode(data.subarray(end)).trim().split(/\s+/).map(Number);
   let cursor = 0;
@@ -76,7 +77,11 @@ export function decodeRoomMap(buffer) {
   const algorithm = algorithms[read(0, 5)];
   const settings = { sector: read(4, 64), portals: read(0, 2), wide: read(2, 64), stride: read(2, 64),
     representative: read(0, 1), crossing: read(0, 1), budget: read(0, 67108864), trace: read(0, 100000), show: true };
+  if ((algorithm === 'hpa' || algorithm === 'mma') && (settings.sector < 32 || settings.sector % 2)) {
+    throw Error('联机分区边长需为 32–64 的偶数');
+  }
   const movement = read(0, 1);
+  const avoidance = cursor < values.length ? read(0, 5) : 0;
   const grid = new MapGrid(width, height, 1);
   const rts = new TileMap(grid);
   const flags = data.slice(headerEnd + 1, end);
@@ -86,6 +91,6 @@ export function decodeRoomMap(buffer) {
   }
   const goal = { x: gx, y: gy, z: 0 };
   const terrain = { grid, rts, buildings: new Set(buildings), start: units[0].position, goal, view: {}, manualUnits: units };
-  return { terrain, scenario: { ...terrain, buildings, rts: { flags }, units, algorithm, movement, settings,
+  return { terrain, scenario: { ...terrain, buildings, rts: { flags }, units, algorithm, movement, avoidance, settings,
     edits: [], moves: [], changes: [] } };
 }

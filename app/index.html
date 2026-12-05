@@ -31,6 +31,9 @@
           <label id="movement-rule-label" class="seed-field">移动规则
             <select id="movement-rule"><option value="0">常规避让</option><option value="1">SC2 风格推挤</option></select>
           </label>
+          <label id="avoidance-rule-label" class="seed-field">分层避堵策略
+            <select id="avoidance-rule"><option value="0">自动组合</option><option value="1">等待腾位</option><option value="2">窄口预约</option><option value="3">局部 A*（3×3 分区）</option><option value="4">抽象层重规划</option><option value="5">短时协作避让</option></select>
+          </label>
           <div class="roster-actions">
             <button id="select-unit" type="button" aria-pressed="true">选择单位</button>
             <button id="place-unit" type="button" aria-pressed="false">添加单位</button>
@@ -86,7 +89,7 @@
         <details id="hierarchy-settings" class="hierarchy-settings" hidden open>
           <summary>分层参数 <span id="settings-summary"></span></summary>
           <div class="parameter-fields">
-            <label title="每个正方形分区的边长，必须为偶数">正方形分区边长（格）<input id="sector-size" type="number" min="4" max="64" step="2" value="8" required></label>
+            <label title="正方形分区的边长，范围 32–64，必须为偶数">正方形分区边长（格）<input id="sector-size" type="number" min="32" max="64" step="2" value="32" required></label>
             <label class="grid-only-setting" title="达到预算会停止本次查询；0 表示不限">抽象扩展预算<input id="search-budget" type="number" min="0" max="67108864" value="0" required></label>
             <label id="portal-settings">入口采样<select id="portal-policy"><option value="0">按入口宽度</option><option value="1">仅取中点</option><option value="2">按间隔取点</option></select></label>
             <label id="threshold-settings">宽入口阈值（格）<input id="portal-wide" type="number" min="2" max="64" value="6" required></label>
