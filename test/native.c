@@ -71,11 +71,15 @@ int pathlab_test_c(pathlab_lab_write write, void* user) {
     pl_rts_map* map = pl_rts_create(10, 10);
     pl_unit unit = {1, start, PL_GROUND, 0};
     pl_rts_options rts_options = pl_rts_default_options();
-    rts_options.algorithm = PL_RTS_MMA;
+    rts_options.algorithm = PL_RTS_THETA;
+    result = pl_rts_route(map, PL_GROUND, 0, start, goal, &rts_options);
+    ok = ok && pl_result_status(result) == PL_FOUND && pl_result_cost(result) == 126;
+    pl_result_destroy(result);
     pl_squad* squad = pl_squad_create_with_options(map, &unit, 1, &rts_options);
     pl_rts_destroy(map);
     ok = ok && pl_squad_set_avoidance(squad, PL_RTS_LOCAL_REPAIR) &&
-        pl_squad_command(squad, goal) && pl_squad_step(squad) && pl_squad_tick(squad) == 1;
+        pl_squad_set_movement_rule(squad, PL_RTS_PIBT) && pl_squad_command(squad, goal) &&
+        pl_squad_step(squad) && pl_squad_tick(squad) == 1;
     pl_squad_destroy(squad);
     if (!ok) {
         write("PathLab C API tests failed\n", user);

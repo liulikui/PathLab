@@ -14,7 +14,7 @@ using Clock = std::chrono::steady_clock;
 using Action = std::array<int, 5>;
 
 namespace {
-constexpr int version = 9;
+constexpr int version = 10;
 constexpr int max_players = 4;
 constexpr auto frame_interval = std::chrono::milliseconds(100);
 
@@ -92,7 +92,7 @@ struct LockstepRoom::State {
         if (kind == 2) return x >= 0 && x < width * height && y >= 0 && y <= 15;
         if (kind == 3) return x >= 1 && x <= units && owns(x) && y >= 1 && y <= 7;
         if (seat != 0 || x != 0) return false;
-        return (kind == 4 && y >= 0 && y <= 1) || (kind == 5 && y >= 0 && y <= 5);
+        return (kind == 4 && y >= 0 && y <= 4) || (kind == 5 && y >= 0 && y <= 5);
     }
 };
 

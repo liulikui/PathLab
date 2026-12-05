@@ -133,8 +133,12 @@ void pl_continuous_result_destroy(pl_continuous_result* result);
 typedef struct { uint8_t height, ramp, ground_blocked, air_blocked; } pl_tile;
 typedef struct { int32_t id; pl_point position; pl_layer layer; int32_t radius; int32_t footprint_side; } pl_unit;
 typedef struct { pl_unit unit; int has_goal; pl_point goal; size_t path_size; } pl_unit_state;
-typedef enum { PL_RTS_ASTAR, PL_RTS_DIJKSTRA, PL_RTS_JPS, PL_RTS_FLOW, PL_RTS_HPA, PL_RTS_MMA, PL_RTS_SC2 } pl_rts_algorithm;
-typedef enum { PL_RTS_AVOID, PL_RTS_SC2_PUSH } pl_rts_movement;
+typedef enum {
+    PL_RTS_ASTAR, PL_RTS_DIJKSTRA, PL_RTS_JPS, PL_RTS_FLOW, PL_RTS_HPA, PL_RTS_MMA, PL_RTS_SC2,
+    PL_RTS_THETA, PL_RTS_JPS_PLUS, PL_RTS_LPA, PL_RTS_DSTAR_LITE, PL_RTS_CPD,
+    PL_RTS_CONTRACTION, PL_RTS_SUBGOAL, PL_RTS_HAA, PL_RTS_ANYA, PL_RTS_POLYANYA
+} pl_rts_algorithm;
+typedef enum { PL_RTS_AVOID, PL_RTS_SC2_PUSH, PL_RTS_PIBT, PL_RTS_LACAM, PL_RTS_TIME_RESERVATION } pl_rts_movement;
 typedef enum { PL_RTS_ADAPTIVE, PL_RTS_WAIT, PL_RTS_RESERVE, PL_RTS_LOCAL_REPAIR, PL_RTS_ABSTRACT_REPLAN,
                PL_RTS_COOPERATIVE } pl_rts_avoidance;
 typedef struct {

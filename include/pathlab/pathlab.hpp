@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -286,6 +287,7 @@ public:
     std::size_t node_count() const noexcept;
     std::size_t edge_count() const noexcept;
     SearchResult find(Point start, Point goal, int footprint, const SearchOptions& options = {}) const;
+    HierarchyPlan plan(Point start, Point goal, int footprint, std::uint64_t budget = 0) const;
 private:
     struct Implementation;
     std::unique_ptr<Implementation> impl_;
@@ -296,8 +298,11 @@ struct Tile {
     std::uint8_t height = 0;
     bool ramp = false, ground = false, air = false;
 };
-enum class RtsAlgorithm { astar, dijkstra, jps, flow, hpa, mma, sc2 }; // sc2 is a legacy preset.
-enum class RtsMovement { avoid, sc2_push };
+enum class RtsAlgorithm {
+    astar, dijkstra, jps, flow, hpa, mma, sc2, // sc2 is a legacy preset.
+    theta, jps_plus, lpa, dstar_lite, cpd, contraction, subgoal, haa, anya, polyanya
+};
+enum class RtsMovement { avoid, sc2_push, pibt, lacam, reservation };
 enum class RtsAvoidance { adaptive, wait, reserve, local, abstract, cooperative };
 struct RtsOptions {
     RtsAlgorithm algorithm = RtsAlgorithm::astar;
@@ -397,6 +402,7 @@ private:
     detail::TerrainGraph movement_graph(const UnitState& state, const UnitState* yielding = nullptr) const;
     void mark_occupancy(const Unit& unit, bool occupied);
     bool try_push(std::size_t index, const std::vector<Point>& previous);
+    bool coordinated_step();
     void schedule_plan(const std::vector<std::int32_t>& selected_ids);
     void reset_route(UnitState& state);
     bool staged_planning() const noexcept;
@@ -407,9 +413,29 @@ private:
     bool cooperative_step(UnitState& state, const Graph& live, const Graph& terrain);
     bool reserve_passage(UnitState& state, const Graph& terrain);
     SearchResult segment_route(UnitState& state, Point from, Point goal, const Graph& clearance, bool prefetch = false);
+    SearchResult experimental_segment(const Unit& unit, Point from, Point goal);
     void prefetch_segment(UnitState& state, const Graph& terrain);
     void recover_formation();
     std::map<std::pair<Layer, int>, std::unique_ptr<Hierarchy>> indexes_;
+    std::map<Layer, std::unique_ptr<AnnotatedHierarchy>> annotated_indexes_;
+    struct SectorTools {
+        Grid grid;
+        std::optional<JpsPlus> jumps;
+        std::optional<CompressedPathDatabase> database;
+        std::optional<ContractionHierarchy> contraction;
+        std::optional<SubgoalGraph> subgoals;
+        std::optional<NavigationMesh> mesh;
+    };
+    using SectorKey = std::tuple<Layer, int, int, int>;
+    std::list<std::pair<SectorKey, SectorTools>> sector_tools_;
+    struct IncrementalStage {
+        SectorKey key;
+        Cell from, goal;
+        std::uint64_t revision;
+        Grid grid;
+        IncrementalGridSearch search;
+    };
+    std::map<std::int32_t, IncrementalStage> incremental_stages_;
     std::map<std::pair<Layer, int>, std::shared_ptr<const detail::TerrainGraph>> static_graphs_;
     std::array<detail::Buffer<std::uint64_t, MemoryKind::occupancy>, 2> occupied_;
     std::vector<std::int32_t> pending_plans_;

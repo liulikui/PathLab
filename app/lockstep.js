@@ -1,8 +1,7 @@
 import { MapGrid, TileMap } from './map-model.js';
-import { encodeRtsScenario } from './native.js';
+import { encodeRtsScenario, rtsAlgorithmIds } from './native.js';
 
-const protocol = 9;
-const algorithms = ['astar', 'dijkstra', 'jps', 'flow', 'hpa', 'mma'];
+const protocol = 10;
 
 async function post(path, body, binary = false, keepalive = false) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-PathLab': '1' }, body, keepalive });
@@ -74,13 +73,14 @@ export function decodeRoomMap(buffer) {
     id: index + 1, position: { x: read(0, width - 1), y: read(0, height - 1), z: read(0, 0) },
     layer: read(0, 1) ? 'air' : 'ground', side: read(1, 7),
   }));
-  const algorithm = algorithms[read(0, 5)];
+  const encodedAlgorithm = rtsAlgorithmIds[read(0, rtsAlgorithmIds.length - 1)];
+  const algorithm = encodedAlgorithm === 'sc2-legacy' ? 'astar' : encodedAlgorithm;
   const settings = { sector: read(4, 64), portals: read(0, 2), wide: read(2, 64), stride: read(2, 64),
     representative: read(0, 1), crossing: read(0, 1), budget: read(0, 67108864), trace: read(0, 100000), show: true };
   if ((algorithm === 'hpa' || algorithm === 'mma') && (settings.sector < 32 || settings.sector % 2)) {
     throw Error('联机分区边长需为 32–64 的偶数');
   }
-  const movement = read(0, 1);
+  const movement = read(0, 4);
   const avoidance = cursor < values.length ? read(0, 5) : 0;
   const grid = new MapGrid(width, height, 1);
   const rts = new TileMap(grid);

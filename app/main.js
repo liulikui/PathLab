@@ -101,18 +101,24 @@ let rtsWarmup = null;
 let rtsWarmupTimer = null;
 const defaultSettings = { sector: 32, portals: 0, wide: 6, stride: 8, representative: 0, crossing: 0,
   trace: 25000, budget: 0, show: true };
-const preferences = { hpa: { ...defaultSettings }, mma: { ...defaultSettings }, haa: { ...defaultSettings } };
+const localRefiners = ['theta', 'jps-plus', 'lpa', 'dstar-lite', 'cpd', 'ch', 'subgoal', 'anya', 'polyanya'];
+const movementAlgorithms = ['pibt', 'lacam', 'reservation'];
+const preferences = Object.fromEntries(['hpa', 'mma', 'haa', ...localRefiners].map(id => [id, { ...defaultSettings }]));
 const parameterInputs = {
   'sector-size': 'sector', 'portal-policy': 'portals', 'portal-wide': 'wide', 'portal-stride': 'stride',
   'region-representative': 'representative', 'region-crossing': 'crossing',
   'search-budget': 'budget', 'trace-limit': 'trace', 'show-sectors': 'show',
 };
 
-function hierarchical() { return algorithm === 'hpa' || algorithm === 'mma' || algorithm === 'haa'; }
-function multiAgent() { return ['pibt', 'lacam', 'reservation'].includes(algorithm); }
+function hierarchical() {
+  return ['hpa', 'mma', 'haa'].includes(algorithm) || (mode === 'rts' && localRefiners.includes(algorithm));
+}
+function multiAgent() { return movementAlgorithms.includes(algorithm); }
 function intervalSearch() { return algorithm === 'anya' || algorithm === 'polyanya'; }
 function usesPreprocessing() { return hierarchical() || intervalSearch() || ['jps-plus', 'cpd', 'ch', 'subgoal'].includes(algorithm); }
-function settings() { return preferences[algorithm] ?? defaultSettings; }
+function settings() {
+  return mode === '2d' && localRefiners.includes(algorithm) ? defaultSettings : preferences[algorithm] ?? defaultSettings;
+}
 
 function refreshParameters(populate = true) {
   const visible = mode !== '3d' && hierarchical();
@@ -125,7 +131,8 @@ function refreshParameters(populate = true) {
   $('stride-settings').hidden = !hpa || options.portals !== 2;
   $('representative-settings').hidden = hpa;
   $('crossing-settings').hidden = hpa;
-  $('settings-summary').textContent = (algorithm === 'haa' ? 'HAA*' : hpa ? 'HPA*' : 'MMA') + ' · ' + options.sector + ' × ' + options.sector;
+  const name = localRefiners.includes(algorithm) ? 'HPA* 粗路径' : algorithm === 'haa' ? 'HAA*' : hpa ? 'HPA*' : 'MMA';
+  $('settings-summary').textContent = name + ' · ' + options.sector + ' × ' + options.sector;
   if (!populate) return;
   for (const [id, key] of Object.entries(parameterInputs)) {
     const input = $(id);
@@ -162,7 +169,7 @@ function refreshControls() {
   $('rts-tools').hidden = !rts;
   $('sync-tools').hidden = !rts;
   $('push-scenario-hint').hidden = !terrain.pushDemo || $('movement-rule').value !== '1';
-  $('avoidance-rule-label').hidden = !rts || !hierarchical();
+  $('avoidance-rule-label').hidden = !rts || !hierarchical() || Number($('movement-rule').value) >= 2;
   $('placement-settings').hidden = !rts || (!manual && brush !== 'place');
   $('select-unit').setAttribute('aria-pressed', String(brush === 'select'));
   $('place-unit').setAttribute('aria-pressed', String(brush === 'place'));
@@ -180,7 +187,8 @@ function refreshControls() {
   if (grid.depth > 1) {
     $('layers').replaceChildren(...Array.from({ length: grid.depth }, (_, z) => new Option('Z = ' + z, z, false, z === layer)));
   }
-  const available = mode === '2d' ? algorithms : algorithms.slice(0, mode === 'rts' ? 6 : 4);
+  const available = mode === 'rts' ? algorithms.filter(([id]) => !movementAlgorithms.includes(id)) :
+    mode === '2d' ? algorithms : algorithms.slice(0, 4);
   $('mapf-settings').hidden = mode !== '2d' || !multiAgent();
   buttons($('algorithms'), available.filter(([id]) => grid.depth === 1 || id !== 'jps'), algorithm, id => {
     algorithm = id;

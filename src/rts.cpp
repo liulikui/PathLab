@@ -1,5 +1,6 @@
 #include "pathlab/pathlab.hpp"
 #include "grid_path.hpp"
+#include "coordination.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -327,13 +328,109 @@ const char* algorithm_name(RtsAlgorithm algorithm) {
         case RtsAlgorithm::hpa: return "route / HPA*";
         case RtsAlgorithm::mma: return "route / MMA";
         case RtsAlgorithm::sc2: return "search / A*";
+        case RtsAlgorithm::theta: return "segment / Theta*";
+        case RtsAlgorithm::jps_plus: return "segment / JPS+";
+        case RtsAlgorithm::lpa: return "segment / LPA*";
+        case RtsAlgorithm::dstar_lite: return "segment / D* Lite";
+        case RtsAlgorithm::cpd: return "segment / CPD";
+        case RtsAlgorithm::contraction: return "segment / CH";
+        case RtsAlgorithm::subgoal: return "segment / Subgoal Graph";
+        case RtsAlgorithm::haa: return "Hierarchy::annotated plan";
+        case RtsAlgorithm::anya: return "segment / horizontal intervals";
+        case RtsAlgorithm::polyanya: return "segment / mesh intervals";
     }
     return "route";
 }
 
+bool extended_route(RtsAlgorithm algorithm) {
+    return algorithm >= RtsAlgorithm::theta && algorithm <= RtsAlgorithm::polyanya;
+}
+
+Algorithm grid_algorithm(RtsAlgorithm algorithm) {
+    switch (algorithm) {
+        case RtsAlgorithm::theta: return Algorithm::theta;
+        case RtsAlgorithm::jps_plus: return Algorithm::jps_plus;
+        case RtsAlgorithm::lpa: return Algorithm::lpa;
+        case RtsAlgorithm::dstar_lite: return Algorithm::dstar_lite;
+        case RtsAlgorithm::cpd: return Algorithm::cpd;
+        case RtsAlgorithm::contraction: return Algorithm::contraction;
+        case RtsAlgorithm::subgoal: return Algorithm::subgoal;
+        default: return Algorithm::astar;
+    }
+}
+
+bool interval_route(RtsAlgorithm algorithm) {
+    return algorithm == RtsAlgorithm::anya || algorithm == RtsAlgorithm::polyanya;
+}
+
+Grid sector_clearance(const TerrainGraph& terrain, const Grid& world, Point origin, int span) {
+    Grid crop(std::min(span, world.width() - origin.x), std::min(span, world.height() - origin.y));
+    for (int y = 0; y < crop.height(); ++y) for (int x = 0; x < crop.width(); ++x) {
+        if (!terrain.open(world.id({x + origin.x, y + origin.y}))) crop.set_blocked({x, y});
+    }
+    return crop;
+}
+
+SearchResult discrete_segments(const Grid& grid, const std::vector<Point>& anchors, const SearchResult& original) {
+    if (anchors.empty()) return {};
+    SearchResult result;
+    result.status = SearchStatus::found;
+    result.stats = original.stats;
+    result.path.push_back(anchors.front());
+    std::vector<Point> segment;
+    for (std::size_t i = 1; i < anchors.size(); ++i) {
+        if (!detail::straight_grid_path(anchors[i - 1], anchors[i], [&](Point a, Point b) {
+            return grid.neighbor(grid.id(a), b.x - a.x, b.y - a.y) != no_cell;
+        }, segment)) return {};
+        result.path.insert(result.path.end(), segment.begin() + 1, segment.end());
+    }
+    result.cost = detail::grid_path_cost(grid, result.path);
+    return result;
+}
+
+SearchResult mesh_segment(const NavigationMesh& mesh, const Grid& crop, Point start, Point goal, std::uint64_t budget) {
+    const auto route = mesh.find({start.x + .5, start.y + .5}, {goal.x + .5, goal.y + .5}, budget);
+    if (route.status != SearchStatus::found) return {};
+    std::vector<Point> anchors{start};
+    for (std::size_t i = 1; i + 1 < route.path.size(); ++i) {
+        const auto p = route.path[i];
+        // A geometric corner can touch several centers. Pick a legal center
+        // in a fixed order, then validate every resulting one-cell move.
+        const auto x = static_cast<int>(p.x), y = static_cast<int>(p.y);
+        const auto nearest = [&](Point a) {
+            return crop.estimate(crop.id(anchors.back()), crop.id(a)) + crop.estimate(crop.id(a), crop.id(goal));
+        };
+        auto best = std::make_pair(infinite_cost, no_cell);
+        for (const auto candidate : {Point{x - 1, y - 1}, Point{x, y - 1}, Point{x - 1, y}, Point{x, y}}) {
+            const auto cell = crop.id(candidate);
+            if (!crop.open(cell)) continue;
+            std::vector<Point> segment;
+            if (!detail::straight_grid_path(anchors.back(), candidate, [&](Point a, Point b) {
+                return crop.neighbor(crop.id(a), b.x - a.x, b.y - a.y) != no_cell;
+            }, segment)) continue;
+            best = std::min(best, std::make_pair(nearest(candidate), cell));
+        }
+        if (best.second == no_cell) return {};
+        anchors.push_back(crop.point(best.second));
+    }
+    anchors.push_back(goal);
+    SearchResult search_result;
+    search_result.stats.expanded = route.expanded;
+    return discrete_segments(crop, anchors, search_result);
+}
+
+SearchResult translate_and_validate(SearchResult result, const Graph& terrain, Point origin) {
+    if (result.status != SearchStatus::found) return result;
+    for (auto& point : result.path) { point.x += origin.x; point.y += origin.y; }
+    if (std::adjacent_find(result.path.begin(), result.path.end(), [&](Point a, Point b) {
+        return !permits(terrain, a, b);
+    }) != result.path.end()) return {};
+    return result;
+}
+
 SearchResult rts_route(const Graph& graph, Point start, Point goal,
                        const RtsOptions& options) {
-    if (options.algorithm < RtsAlgorithm::astar || options.algorithm > RtsAlgorithm::sc2) {
+    if (options.algorithm < RtsAlgorithm::astar || options.algorithm > RtsAlgorithm::polyanya) {
         throw std::invalid_argument("Unknown RTS algorithm");
     }
     if (options.algorithm == RtsAlgorithm::sc2) {
@@ -353,6 +450,46 @@ SearchResult rts_route(const Graph& graph, Point start, Point goal,
     }
     const auto& terrain = static_cast<const TerrainGraph&>(graph);
     const auto centers = terrain.centers();
+    if (extended_route(options.algorithm)) {
+        const auto fallback = Hierarchy(centers, Abstraction::hpa, options.hierarchy,
+            terrain.flat() ? nullptr : std::make_shared<TerrainGraph>(terrain));
+        if (options.algorithm == RtsAlgorithm::haa && terrain.flat())
+            return AnnotatedHierarchy(centers, {1}, options.hierarchy).find(start, goal, 1, {Algorithm::astar, options.max_expanded});
+        const auto plan = fallback.plan(start, goal, options.max_expanded);
+        if (plan.status != SearchStatus::found) { SearchResult result; result.status = plan.status; return result; }
+        SearchResult result;
+        result.path.push_back(start);
+        result.cost = 0;
+        auto current = start;
+        const auto span = options.hierarchy.sector_size;
+        for (const auto next : plan.waypoints) {
+            SearchResult part;
+            if (options.algorithm != RtsAlgorithm::haa && current.x / span == next.x / span && current.y / span == next.y / span) {
+                const Point origin{current.x / span * span, current.y / span * span};
+                const auto crop = sector_clearance(terrain, centers, origin, span);
+                const Point a{current.x - origin.x, current.y - origin.y}, b{next.x - origin.x, next.y - origin.y};
+                try {
+                    if (interval_route(options.algorithm))
+                        part = mesh_segment(NavigationMesh::from_grid(crop, options.algorithm == RtsAlgorithm::polyanya), crop, a, b, 4096);
+                    else part = search(crop, a, b, {grid_algorithm(options.algorithm), options.max_expanded});
+                    if (options.algorithm == RtsAlgorithm::theta && part.status == SearchStatus::found)
+                        part = discrete_segments(crop, part.path, part);
+                    part = translate_and_validate(std::move(part), terrain, origin);
+                } catch (const std::length_error&) {
+                    // Use the existing bounded refinement when a local index is too dense.
+                }
+            }
+            if (part.status != SearchStatus::found) part = fallback.refine(current, next);
+            if (part.status != SearchStatus::found) return {};
+            result.path.insert(result.path.end(), part.path.begin() + 1, part.path.end());
+            result.cost += part.cost;
+            result.stats.expanded += part.stats.expanded;
+            current = next;
+        }
+        result.status = SearchStatus::found;
+        result.stats.refined = result.path.size();
+        return result;
+    }
     if (options.algorithm != RtsAlgorithm::jps) {
         return Hierarchy(centers, options.algorithm == RtsAlgorithm::hpa ? Abstraction::hpa : Abstraction::mma,
                          options.hierarchy, terrain.flat() ? nullptr : std::make_shared<TerrainGraph>(terrain))
@@ -491,10 +628,13 @@ Squad::Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& optio
 void Squad::prepare_navigation() {
     if (index_revision_ != map_.revision()) {
         indexes_.clear();
+        annotated_indexes_.clear();
+        sector_tools_.clear();
         static_graphs_.clear();
         index_revision_ = map_.revision();
     }
-    const auto method = options_.algorithm == RtsAlgorithm::hpa ? Abstraction::hpa : Abstraction::mma;
+    const auto method = options_.algorithm == RtsAlgorithm::mma ? Abstraction::mma : Abstraction::hpa;
+    std::set<Layer> annotated_changed;
     for (const auto& state : units_) {
         const auto& unit = state.unit;
         const auto key = std::make_pair(unit.layer, unit_side(unit));
@@ -503,16 +643,27 @@ void Squad::prepare_navigation() {
         auto terrain = std::make_shared<TerrainGraph>(static_cast<TerrainGraph&>(*graph));
         terrain->prepare_static_collision();
         static_graphs_.emplace(key, terrain);
+        if (options_.algorithm == RtsAlgorithm::haa && terrain->flat() && key.second <= 7)
+            annotated_changed.insert(unit.layer);
         if (!hierarchical()) continue;
         auto index = std::make_unique<Hierarchy>(terrain->centers(), method, options_.hierarchy,
             terrain->flat() ? nullptr : terrain);
         if (staged_planning() && options_.algorithm == RtsAlgorithm::mma) index->prepare_mma_landmarks();
         indexes_.emplace(key, std::move(index));
     }
+    for (const auto layer : annotated_changed) {
+        std::vector<int> sizes;
+        for (const auto& [key, terrain] : static_graphs_) {
+            if (key.first == layer && key.second <= 7 && terrain->flat()) sizes.push_back(key.second);
+        }
+        const auto base = map_.graph(layer, 0);
+        const auto& terrain = static_cast<const TerrainGraph&>(*base);
+        annotated_indexes_[layer] = std::make_unique<AnnotatedHierarchy>(terrain.centers(), sizes, options_.hierarchy);
+    }
 }
 
 bool Squad::hierarchical() const noexcept {
-    return options_.algorithm == RtsAlgorithm::hpa || options_.algorithm == RtsAlgorithm::mma;
+    return options_.algorithm == RtsAlgorithm::hpa || options_.algorithm == RtsAlgorithm::mma || extended_route(options_.algorithm);
 }
 
 bool Squad::staged_planning() const noexcept {
@@ -672,9 +823,18 @@ void Squad::plan(const std::vector<std::int32_t>& selected_ids) {
             if (!index) return measured(state, tick_, options_.profile_timeline, algorithm_name(options_.algorithm), [&] {
                 return rts_route(*graph, unit.position, goal, options_);
             });
-            auto abstract = measured(state, tick_, options_.profile_timeline, "Hierarchy::plan", [&] {
-                return index->plan(unit.position, goal, options_.max_expanded);
-            });
+            HierarchyPlan abstract;
+            const auto annotated = annotated_indexes_.find(unit.layer);
+            if (annotated != annotated_indexes_.end() && unit_side(unit) <= 7) {
+                abstract = measured(state, tick_, options_.profile_timeline, "Hierarchy::annotated plan", [&] {
+                    return annotated->second->plan(unit.position, goal, unit_side(unit), options_.max_expanded);
+                });
+            }
+            if (abstract.status == SearchStatus::unreachable) {
+                abstract = measured(state, tick_, options_.profile_timeline, "Hierarchy::plan", [&] {
+                    return index->plan(unit.position, goal, options_.max_expanded);
+                });
+            }
             state.waypoints = std::move(abstract.waypoints);
             SearchResult result;
             result.status = abstract.status;
@@ -714,6 +874,7 @@ bool Squad::set_unit_footprint(std::int32_t id, int side) {
     const auto graph = map_.graph(unit.layer, 0, occupied, side);
     if (!graph->open(graph->id(unit.position))) return false;
     repairs_.erase(id);
+    incremental_stages_.erase(id);
     mark_occupancy(found->unit, false);
     found->unit.footprint_side = side;
     mark_occupancy(found->unit, true);
@@ -722,7 +883,82 @@ bool Squad::set_unit_footprint(std::int32_t id, int side) {
     return true;
 }
 
+SearchResult Squad::experimental_segment(const Unit& unit, Point from, Point goal) {
+    const auto span = options_.hierarchy.sector_size;
+    const Point origin{from.x / span * span, from.y / span * span};
+    if (goal.x / span != from.x / span || goal.y / span != from.y / span) return {};
+    const auto algorithm = options_.algorithm;
+    const auto& terrain = static_graph(unit);
+    const SectorKey key{unit.layer, unit_side(unit), origin.x, origin.y};
+    const auto stored = std::find_if(sector_tools_.begin(), sector_tools_.end(), [&](const auto& entry) { return entry.first == key; });
+    if (stored == sector_tools_.end()) {
+        sector_tools_.emplace_front(key, SectorTools{sector_clearance(terrain, map_.grid(), origin, span)});
+        if (sector_tools_.size() > 8) sector_tools_.pop_back();
+    } else sector_tools_.splice(sector_tools_.begin(), sector_tools_, stored);
+    auto& tools = sector_tools_.front().second;
+    const auto& crop = tools.grid;
+    const Point a{from.x - origin.x, from.y - origin.y}, b{goal.x - origin.x, goal.y - origin.y};
+    const auto query = SearchOptions{grid_algorithm(algorithm),
+        options_.max_expanded ? std::min<std::uint64_t>(options_.max_expanded, 4096) : 4096};
+    SearchResult path;
+    if (algorithm == RtsAlgorithm::jps_plus) {
+        if (!tools.jumps) tools.jumps.emplace(crop);
+        path = tools.jumps->find(a, b, query);
+    } else if (algorithm == RtsAlgorithm::cpd) {
+        if (!tools.database) tools.database.emplace(crop, 4);
+        path = tools.database->find(a, b, query);
+    } else if (algorithm == RtsAlgorithm::contraction) {
+        if (!tools.contraction) tools.contraction.emplace(crop);
+        path = tools.contraction->find(a, b, query);
+    } else if (algorithm == RtsAlgorithm::subgoal) {
+        if (!tools.subgoals) tools.subgoals.emplace(crop, 3000000);
+        path = tools.subgoals->find(a, b, query);
+    } else if (interval_route(algorithm)) {
+        if (!tools.mesh) tools.mesh.emplace(NavigationMesh::from_grid(crop, algorithm == RtsAlgorithm::polyanya));
+        path = mesh_segment(*tools.mesh, crop, a, b, query.max_expanded);
+    } else if (algorithm == RtsAlgorithm::lpa || algorithm == RtsAlgorithm::dstar_lite) {
+        auto found = incremental_stages_.find(unit.id);
+        const auto source = crop.id(a), target = crop.id(b);
+        if (found != incremental_stages_.end() && (found->second.key != key || found->second.goal != target ||
+            (algorithm == RtsAlgorithm::lpa && found->second.from != source))) {
+            incremental_stages_.erase(found);
+            found = incremental_stages_.end();
+        }
+        if (found == incremental_stages_.end()) {
+            found = incremental_stages_.emplace(unit.id, IncrementalStage{key, source, target,
+                index_revision_, crop, IncrementalGridSearch(crop, a, b, query.algorithm)}).first;
+        }
+        auto& state = found->second;
+        if (state.revision != index_revision_) {
+            for (Cell cell = 0; cell < crop.size(); ++cell) {
+                if (state.grid.open(cell) != crop.open(cell)) state.search.set_blocked(crop.point(cell), !crop.open(cell));
+            }
+            state.grid = crop;
+            state.revision = index_revision_;
+        }
+        if (algorithm == RtsAlgorithm::dstar_lite && state.from != source) {
+            state.search.move_start(a);
+            state.from = source;
+        }
+        path = state.search.find(query);
+    } else {
+        path = search(crop, a, b, query);
+        if (path.status == SearchStatus::found) path = discrete_segments(crop, path.path, path);
+    }
+    return translate_and_validate(std::move(path), terrain, origin);
+}
+
 SearchResult Squad::segment_route(UnitState& state, Point from, Point goal, const Graph& clearance, bool prefetch) {
+    if (extended_route(options_.algorithm) && options_.algorithm != RtsAlgorithm::haa) {
+        try {
+            auto result = measured(state, tick_, options_.profile_timeline, algorithm_name(options_.algorithm), [&] {
+                return experimental_segment(state.unit, from, goal);
+            });
+            if (result.status == SearchStatus::found) return result;
+        } catch (const std::length_error&) {
+            // A dense sector can exceed an experimental index's build budget.
+        }
+    }
     const auto detailed = [&] {
         return indexes_.at({state.unit.layer, unit_side(state.unit)})->refine(from, goal);
     };
@@ -1004,7 +1240,7 @@ void Squad::set_avoidance(RtsAvoidance avoidance) {
 
 
 void Squad::set_movement_rule(RtsMovement movement) {
-    if (movement != RtsMovement::avoid && movement != RtsMovement::sc2_push) {
+    if (movement < RtsMovement::avoid || movement > RtsMovement::reservation) {
         throw std::invalid_argument("Unknown RTS movement rule");
     }
     if (options_.movement == movement) return;
@@ -1018,6 +1254,94 @@ void Squad::set_movement_rule(RtsMovement movement) {
         }
     }
     if (!active.empty()) schedule_plan(active);
+}
+
+bool Squad::coordinated_step() {
+    const auto& grid = map_.grid();
+    std::vector<detail::MotionRequest> requests;
+    std::vector<Cell> next;
+    requests.reserve(units_.size());
+    next.reserve(units_.size());
+    bool prefetched = false;
+    for (auto& state : units_) {
+        state.pushed_by.reset();
+        const auto& unit = state.unit;
+        const auto& terrain = static_graph(unit);
+        const auto position = grid.id(unit.position);
+        if (state.goal && position != grid.id(*state.goal)) {
+            if (hierarchical() && state.path.empty()) refine(state, terrain);
+            if (hierarchical() && options_.incremental_hierarchy && !prefetched && !state.path.empty() &&
+                state.path.size() <= 2 && state.next_waypoint < state.waypoints.size()) {
+                prefetch_segment(state, terrain);
+                prefetched = true;
+            }
+            if (state.path.empty() || !permits(terrain, unit.position, state.path.front())) {
+                const auto prefix = std::min<std::size_t>(state.path.size(), 5);
+                const auto rejoin = prefix ? state.path[prefix - 1] : *state.goal;
+                const auto budget = std::min<std::uint64_t>(128, repair_work_);
+                if (budget && grid.estimate(position, grid.id(rejoin)) <= 140) {
+                    auto repair = measured(state, tick_, options_.profile_timeline, "movement / rejoin stage", [&] {
+                        auto shortcut = straight_stage(terrain, unit.position, rejoin);
+                        if (shortcut.status == SearchStatus::found) return shortcut;
+                        const RepairWindow window(terrain, grid, unit.position, options_.hierarchy.sector_size);
+                        return search(window, unit.position, rejoin, {Algorithm::astar, budget});
+                    });
+                    repair_work_ -= repair.stats.expanded;
+                    if (repair.status == SearchStatus::found && repair.path.size() > 1) {
+                        state.path.erase(state.path.begin(), state.path.begin() + prefix);
+                        state.path.insert(state.path.begin(), repair.path.begin() + 1, repair.path.end());
+                    }
+                }
+            }
+        }
+        const bool has_step = state.goal && position != grid.id(*state.goal) && !state.path.empty() &&
+            permits(terrain, unit.position, state.path.front());
+        const auto wanted = has_step ? grid.id(state.path.front()) : position;
+        const auto target = has_step ? grid.id(state.path[std::min<std::size_t>(state.path.size(), 4) - 1]) :
+            !state.path.empty() ? grid.id(state.path.front()) :
+            state.next_waypoint < state.waypoints.size() ? grid.id(state.waypoints[state.next_waypoint]) :
+            state.goal ? grid.id(*state.goal) : position;
+        requests.push_back({&terrain, position, wanted, target, unit_side(unit), occupancy_group(unit.layer), state.goal.has_value()});
+        next.push_back(wanted);
+    }
+    const auto first = std::find_if(requests.begin(), requests.end(), [](const auto& request) {
+        return request.position != request.preferred || request.position != request.target;
+    });
+    if (first == requests.end()) return false;
+    bool conflict = std::any_of(requests.begin(), requests.end(), [](const auto& request) {
+        return request.preferred == request.position && request.position != request.target;
+    });
+    for (std::size_t a = 0; a < requests.size() && !conflict; ++a) {
+        for (std::size_t b = 0; b < a; ++b) {
+            if (requests[a].group == requests[b].group &&
+                detail::swept_grid_overlap(units_[a].unit.position, grid.point(next[a]), requests[a].side,
+                                           units_[b].unit.position, grid.point(next[b]), requests[b].side)) {
+                conflict = true;
+                break;
+            }
+        }
+    }
+    if (conflict) {
+        const auto name = options_.movement == RtsMovement::pibt ? "movement / PIBT" :
+            options_.movement == RtsMovement::lacam ? "movement / LaCAM" : "movement / space-time reservation";
+        next = measured(units_[first - requests.begin()], tick_, options_.profile_timeline, name, [&] {
+            return detail::coordinate_step(grid, requests, options_.movement);
+        });
+    }
+    bool moved = false;
+    for (std::size_t i = 0; i < units_.size(); ++i) {
+        if (next[i] != requests[i].position) mark_occupancy(units_[i].unit, false);
+    }
+    for (std::size_t i = 0; i < units_.size(); ++i) {
+        if (next[i] == requests[i].position) continue;
+        auto& state = units_[i];
+        state.unit.position = grid.point(next[i]);
+        mark_occupancy(state.unit, true);
+        if (!state.path.empty() && grid.id(state.path.front()) == next[i]) state.path.erase(state.path.begin());
+        repairs_.erase(state.unit.id);
+        moved = true;
+    }
+    return moved;
 }
 
 const TerrainGraph& Squad::static_graph(const Unit& unit) const {
@@ -1120,7 +1444,7 @@ bool Squad::try_push(std::size_t index, const std::vector<Point>& previous) {
 void Squad::recover_formation() {
     const auto& grid = map_.grid();
     if (hierarchical()) {
-        if (options_.avoidance != RtsAvoidance::adaptive) return;
+        if (options_.movement < RtsMovement::pibt && options_.avoidance != RtsAvoidance::adaptive) return;
         for (auto& state : units_) {
             if (!state.goal || !state.target) continue;
             const auto start = grid.id(state.unit.position), goal = grid.id(*state.goal);
@@ -1271,6 +1595,11 @@ void Squad::step() {
         const std::vector<std::int32_t> batch(pending_plans_.begin(), end);
         pending_plans_.erase(pending_plans_.begin(), end);
         plan(batch);
+    }
+    if (options_.movement >= RtsMovement::pibt) {
+        if (coordinated_step()) idle_steps_ = 0;
+        else if (idle_steps_ < 4 && !has_pending_work() && ++idle_steps_ == 4) recover_formation();
+        return;
     }
     const auto& grid = map_.grid();
     for (auto it = passage_waiters_.begin(); it != passage_waiters_.end();) {

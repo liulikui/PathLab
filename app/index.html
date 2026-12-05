@@ -22,7 +22,7 @@
     <header class="intro"><div><h1>寻路实验室</h1><p id="description">编辑地图，观察搜索如何在网格中展开。</p></div><span id="dimensions" class="mono"></span></header>
     <div class="workspace">
       <aside class="panel controls">
-        <section><h2>算法</h2><div id="algorithms" class="algorithms"></div></section>
+        <section><h2>寻路算法</h2><div id="algorithms" class="algorithms"></div></section>
         <section id="mapf-settings" hidden>
           <h2>多单位起终点</h2>
           <label for="mapf-agents" class="hint">每行填写起点 X、Y，终点 X、Y 和碰撞边长</label>
@@ -34,10 +34,10 @@
         <section id="rts-tools" hidden>
           <h2>单位编组</h2>
           <select id="unit-type" aria-label="单位编组"><option value="mixed">地面 + 飞行</option><option value="ground">地面编组</option><option value="heavy">重型地面</option><option value="air">飞行编组</option><option value="manual">手动布置</option></select>
-          <label id="movement-rule-label" class="seed-field">移动规则
-            <select id="movement-rule"><option value="0">常规避让</option><option value="1">SC2 风格推挤</option></select>
+          <label id="movement-rule-label" class="seed-field">单位移动规则
+            <select id="movement-rule"><option value="0">常规避让</option><option value="1">SC2 风格推挤</option><option value="2">PIBT 协作</option><option value="3">LaCAM 协作</option><option value="4">时空预约</option></select>
           </label>
-          <label id="avoidance-rule-label" class="seed-field">分层避堵策略
+          <label id="avoidance-rule-label" class="seed-field">分层路径修复
             <select id="avoidance-rule"><option value="0">自动组合</option><option value="1">等待腾位</option><option value="2">窄口预约</option><option value="3">局部 A*（3×3 分区）</option><option value="4">抽象层重规划</option><option value="5">短时协作避让</option></select>
           </label>
           <div class="roster-actions">

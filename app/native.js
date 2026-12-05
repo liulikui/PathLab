@@ -1,5 +1,6 @@
 const algorithmIds = ['astar', 'dijkstra', 'jps', 'flow', 'hpa', 'mma', 'theta', 'jps-plus', 'lpa', 'dstar-lite',
   'cpd', 'ch', 'subgoal', 'haa', 'anya', 'polyanya'];
+export const rtsAlgorithmIds = [...algorithmIds.slice(0, 6), 'sc2-legacy', ...algorithmIds.slice(6)];
 const xyz = ({ x, y, z = 0 }) => [x, y, z];
 
 async function request(body, path = '/api/native', keepalive = false) {
@@ -38,7 +39,7 @@ export function encodeRtsScenario({ grid, goal, rts, buildings, units, algorithm
   const tail = [
     buildings.length, ...buildings, units.length,
     ...units.flatMap(unit => [...xyz(unit.position), Number(unit.layer === 'air'), unit.side]),
-    algorithmIds.indexOf(algorithm), settings.sector, settings.portals, settings.wide, settings.stride,
+    rtsAlgorithmIds.indexOf(algorithm), settings.sector, settings.portals, settings.wide, settings.stride,
     settings.representative, settings.crossing, settings.budget, settings.trace, movement, avoidance,
   ].join(' ');
   return new Blob([header, ' ', rts.flags, ' ', tail], { type: 'application/octet-stream' });

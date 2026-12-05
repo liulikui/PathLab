@@ -355,7 +355,7 @@ Demo::RtsSetup Demo::read_rts_setup(int width, int height, bool interactive, boo
     options.shared_unit_occupancy = extended;
     options.profile_timeline = extended;
     if (interactive) {
-        options.algorithm = static_cast<RtsAlgorithm>(read(0, 6));
+        options.algorithm = static_cast<RtsAlgorithm>(read(0, static_cast<int>(RtsAlgorithm::polyanya)));
         options.hierarchy = {read(4, 64), static_cast<HpaPortals>(read(0, 2)), read(2, 64), read(2, 64),
                              static_cast<MmaRepresentative>(read(0, 1)), static_cast<MmaCrossing>(read(0, 1))};
         if (large) {
@@ -526,7 +526,7 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     auto setup = io.read_rts_setup(width, height, true, true, true);
     input >> std::ws;
     if (input.peek() != std::char_traits<char>::eof()) {
-        setup.options.movement = static_cast<RtsMovement>(io.read(0, 1));
+        setup.options.movement = static_cast<RtsMovement>(io.read(0, static_cast<int>(RtsMovement::reservation)));
     }
     input >> std::ws;
     if (input.peek() != std::char_traits<char>::eof()) {
@@ -559,7 +559,8 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
         const auto id = type == 0 ? grid.id(io.read_point(grid)) :
             type == 3 ? io.read(1, static_cast<int>(squad.units().size())) : io.read(0, grid.size() - 1);
         const auto value = type == 0 ? io.read(1, (1 << squad.units().size()) - 1) :
-            type == 1 || type == 4 ? io.read(0, 1) : type == 5 ? io.read(0, 5) : type == 2 ? io.read(0, 15) : io.read(1, 7);
+            type == 1 ? io.read(0, 1) : type == 4 ? io.read(0, static_cast<int>(RtsMovement::reservation)) :
+            type == 5 ? io.read(0, 5) : type == 2 ? io.read(0, 15) : io.read(1, 7);
         actions.push_back({type, id, value});
     }
     std::vector<std::size_t> rejected;

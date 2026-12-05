@@ -1,5 +1,6 @@
 #include "pathlab/pathlab.hpp"
 #include "grid_path.hpp"
+#include "coordination.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -20,10 +21,20 @@ struct Planning {
     std::vector<detail::Buffer<Cost, MemoryKind::flow>> distances;
     const MultiAgentOptions& options;
     MultiAgentResult result;
+    const std::vector<detail::MotionRequest>* motion = nullptr;
 
     bool conflicts(std::size_t a, Cell from, Cell to, std::size_t b, Cell other, Cell other_to) const {
+        if (motion && (*motion)[a].group != (*motion)[b].group) return false;
         return detail::swept_grid_overlap(grid.point(from), grid.point(to), sides[a],
             grid.point(other), grid.point(other_to), sides[b]);
+    }
+
+    Edges neighbors(std::size_t agent, Cell cell) const {
+        if (motion) {
+            const auto& request = (*motion)[agent];
+            return request.movable ? request.terrain->neighbors(cell) : Edges{};
+        }
+        return clearance.at(sides[agent]).neighbors(cell);
     }
 
     Cost remaining(std::size_t agent, Cell cell) const {
@@ -35,8 +46,12 @@ struct Planning {
         moves.reserve(current.size());
         for (std::size_t i = 0; i < current.size(); ++i) {
             moves.push_back({current[i]});
-            for (const auto edge : clearance.at(sides[i]).neighbors(current[i])) moves.back().push_back(edge.cell);
+            for (const auto edge : neighbors(i, current[i])) moves.back().push_back(edge.cell);
             std::sort(moves.back().begin(), moves.back().end(), [&](Cell a, Cell b) {
+                if (motion && current[i] == (*motion)[i].position) {
+                    const auto preferred = (*motion)[i].preferred;
+                    if ((a == preferred) != (b == preferred)) return a == preferred;
+                }
                 return std::make_pair(remaining(i, a), a) < std::make_pair(remaining(i, b), b);
             });
         }
@@ -138,22 +153,27 @@ struct Planning {
             stack.push_back(id);
         };
         add(start, 0);
+        auto best = std::make_pair(std::numeric_limits<std::uint64_t>::max(), std::size_t{0});
+        const auto emit_route = [&](std::size_t id) {
+            std::vector<std::size_t> route;
+            for (auto at = id;; at = nodes[at].parent) {
+                route.push_back(at);
+                if (at == 0) break;
+            }
+            for (auto at = route.rbegin(); at != route.rend(); ++at) emit(nodes[*at].cells);
+        };
         while (!stack.empty()) {
             const auto id = stack.back();
             auto& node = nodes[id];
             if (node.cells == goals) {
-                std::vector<std::size_t> route;
-                for (auto at = id;; at = nodes[at].parent) {
-                    route.push_back(at);
-                    if (at == 0) break;
-                }
-                for (auto at = route.rbegin(); at != route.rend(); ++at) emit(nodes[*at].cells);
+                emit_route(id);
                 result.status = SearchStatus::found;
                 return;
             }
             if (node.pending.empty()) { stack.pop_back(); continue; }
             if (result.iterations == options.max_iterations || result.assignments == options.max_assignments) {
                 result.status = SearchStatus::budget_exhausted;
+                if (motion && best.second != 0) emit_route(best.second);
                 return;
             }
             ++result.iterations;
@@ -169,7 +189,14 @@ struct Planning {
             }
             Configuration next;
             if (assign_next(node.cells, node.moves, order, constraint.fixed, next) &&
-                discovered.find(next) == discovered.end()) add(next, id);
+                discovered.find(next) == discovered.end()) {
+                if (motion) {
+                    std::uint64_t score = 0;
+                    for (std::size_t i = 0; i < next.size(); ++i) score += remaining(i, next[i]);
+                    best = std::min(best, std::make_pair(score, nodes.size()));
+                }
+                add(next, id);
+            }
         }
     }
 
@@ -228,7 +255,7 @@ struct Planning {
                     }
                 };
                 visit(cell);
-                for (const auto edge : clearance.at(sides[agent]).neighbors(cell)) visit(edge.cell);
+                for (const auto edge : neighbors(agent, cell)) visit(edge.cell);
             }
             if (!arrived) { result.status = SearchStatus::budget_exhausted; return; }
         }
@@ -281,6 +308,55 @@ MultiAgentResult plan_agents(const Grid& grid, const std::vector<MultiAgentReque
     else if (options.algorithm == MultiAgentAlgorithm::lacam) planner.lacam(start, order);
     else planner.reserve(start);
     return std::move(planner.result);
+}
+
+std::vector<Cell> detail::coordinate_step(const Grid& grid, const std::vector<MotionRequest>& requests,
+                                          RtsMovement rule) {
+    const MultiAgentOptions options{MultiAgentAlgorithm::pibt, rule == RtsMovement::reservation ? 8u : 24u, 1024};
+    Planning planner{grid, {}, {}, {}, {}, options, {}, &requests};
+    Configuration start;
+    std::vector<std::size_t> order;
+    start.reserve(requests.size());
+    order.reserve(requests.size());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        start.push_back(requests[i].position);
+        planner.sides.push_back(requests[i].side);
+        planner.goals.push_back(requests[i].target);
+        order.push_back(i);
+    }
+    std::stable_partition(order.begin(), order.end(), [&](std::size_t i) { return start[i] != planner.goals[i]; });
+    if (rule == RtsMovement::lacam) planner.lacam(start, order);
+    if (rule == RtsMovement::reservation) planner.reserve(start);
+    if (planner.result.frames.size() > 1) {
+        Configuration next;
+        next.reserve(start.size());
+        for (const auto point : planner.result.frames[1]) next.push_back(grid.id(point));
+        return next;
+    }
+    // Short-window failure can still admit a safe next step.
+    const MultiAgentOptions single{MultiAgentAlgorithm::pibt, 1, 512};
+    Planning fallback{grid, {}, planner.sides, planner.goals, {}, single, {}, &requests};
+    const auto moves = fallback.candidates(start);
+    Configuration next;
+    if (fallback.assign_next(start, moves, order, Configuration(start.size(), no_cell), next) && next != start) return next;
+    // Committed chains already account for all units they would displace.
+    // A failed or exhausted chain should not stall unrelated safe moves.
+    for (std::size_t i = 0; i < next.size(); ++i) if (next[i] == no_cell) next[i] = start[i];
+    for (const auto i : order) {
+        if (next[i] != start[i] || start[i] == planner.goals[i]) continue;
+        for (const auto candidate : moves[i]) {
+            if (candidate == start[i]) continue;
+            bool clear = true;
+            for (std::size_t other = 0; other < start.size(); ++other) {
+                if (i != other && fallback.conflicts(i, start[i], candidate, other, start[other], next[other])) {
+                    clear = false;
+                    break;
+                }
+            }
+            if (clear) { next[i] = candidate; break; }
+        }
+    }
+    return next;
 }
 
 } // namespace pathlab

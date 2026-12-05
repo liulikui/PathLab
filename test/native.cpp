@@ -264,6 +264,67 @@ void navigation_mesh_tests() {
             "Interval search missed a visible path across a slanted portal");
 }
 
+void rts_algorithm_extensions() {
+    RtsMap map(128, 128);
+    for (int y = 0; y < 76; ++y) map.set_tile({57, y}, {0, false, true, false});
+    const Point start{12, 16}, goal{108, 21};
+    const std::vector<Unit> roster{{1, start, Layer::ground, 0, 3}};
+    for (const auto algorithm : {RtsAlgorithm::theta, RtsAlgorithm::jps_plus, RtsAlgorithm::lpa,
+                                  RtsAlgorithm::dstar_lite, RtsAlgorithm::cpd, RtsAlgorithm::contraction,
+                                  RtsAlgorithm::subgoal, RtsAlgorithm::haa, RtsAlgorithm::anya, RtsAlgorithm::polyanya}) {
+        RtsOptions options;
+        options.algorithm = algorithm;
+        options.incremental_hierarchy = true;
+        options.hierarchy.sector_size = 16;
+        Squad squad(map, roster, options);
+        squad.command(goal);
+        const auto& unit = squad.units().front();
+        require(unit.goal && unit.waypoints.size() > 1 && unit.path.empty(), "RTS algorithm did not stage its route");
+        for (int i = 0; i < 360 && map.grid().id(unit.unit.position) != map.grid().id(goal); ++i) squad.step();
+        require(map.grid().id(unit.unit.position) == map.grid().id(goal), "RTS stage algorithm failed to reach its target");
+        require(std::any_of(unit.performance.begin(), unit.performance.end(), [](const auto& entry) {
+            return entry.first.find("segment / ") == 0 || entry.first == "Hierarchy::annotated plan";
+        }), "RTS algorithm did not run the selected refiner");
+        const auto route = map.route(start, goal, Layer::ground, 1, options);
+        require(route.status == SearchStatus::found, "RTS route API failed for the selected algorithm");
+        check_path(*map.graph(Layer::ground, 1), route);
+    }
+}
+
+void rts_coordinated_movement_tests() {
+    RtsMap map(64, 32);
+    const std::vector<Unit> roster{{1, {17, 15}, Layer::ground, 0, 3}, {2, {47, 15}, Layer::ground, 0, 3}};
+    for (const auto movement : {RtsMovement::pibt, RtsMovement::lacam, RtsMovement::reservation}) {
+        RtsOptions options;
+        options.algorithm = RtsAlgorithm::mma;
+        options.movement = movement;
+        options.hierarchy.sector_size = 16;
+        options.incremental_hierarchy = true;
+        options.shared_unit_occupancy = true;
+        Squad a(map, roster, options);
+        options.profile_timeline = true;
+        Squad b(map, roster, options);
+        for (auto* squad : {&a, &b}) {
+            squad->command({52, 15}, {1});
+            squad->command({12, 15}, {2});
+        }
+        for (int i = 0; i < 160; ++i) {
+            const auto before = a.units()[0].unit.position, other_before = a.units()[1].unit.position;
+            a.step();
+            b.step();
+            require(a.state_hash() == b.state_hash(), "Profiling changed movement lockstep state");
+            const auto after = a.units()[0].unit.position, other_after = a.units()[1].unit.position;
+            for (int t = 0; t <= 4; ++t) {
+                const auto dx = (4 - t) * (before.x - other_before.x) + t * (after.x - other_after.x);
+                const auto dy = (4 - t) * (before.y - other_before.y) + t * (after.y - other_after.y);
+                require(std::max(std::abs(dx), std::abs(dy)) >= 12, "RTS movement rule allowed units to cross");
+            }
+        }
+        require(a.units()[0].unit.position.x == 52 && a.units()[1].unit.position.x == 12,
+                "RTS movement rule did not resolve a head-on group conflict");
+    }
+}
+
 void collision_tests() {
     Grid sizes(16, 16);
     sizes.set_blocked({8, 8});
@@ -890,6 +951,8 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         grid_algorithm_extensions();
         annotated_and_multi_agent_tests();
         navigation_mesh_tests();
+        rts_algorithm_extensions();
+        rts_coordinated_movement_tests();
         collision_tests();
         group_move_test();
         mixed_formation_test();

@@ -730,7 +730,8 @@ struct AnnotatedHierarchy::Implementation {
 
     int sector(Point p) const { return p.x / span + p.y / span * columns; }
 
-    SearchResult find(Point start, Point goal, int footprint, const SearchOptions& options) const {
+    SearchResult find(Point start, Point goal, int footprint, const SearchOptions& options,
+                      std::vector<Point>* waypoints = nullptr) const {
         if (footprint < 1 || footprint > 7 || !profiles[footprint - 1])
             throw std::invalid_argument("Footprint was not registered in this annotated hierarchy");
         const auto& grid = *profiles[footprint - 1];
@@ -780,6 +781,15 @@ struct AnnotatedHierarchy::Implementation {
         if (cost[end] == infinite_cost) return result;
         std::vector<Cell> route;
         for (auto at = end; at != root; at = parent[at]) route.push_back(cell(at));
+        if (waypoints) {
+            Cell previous = from;
+            for (auto next = route.rbegin(); next != route.rend(); ++next) {
+                if (*next != previous) waypoints->push_back(grid.point(*next));
+                previous = *next;
+            }
+            result.status = SearchStatus::found;
+            return result;
+        }
         result.path.push_back(start);
         result.cost = 0;
         auto current = from;
@@ -810,6 +820,11 @@ std::size_t AnnotatedHierarchy::node_count() const noexcept { return impl_->cell
 std::size_t AnnotatedHierarchy::edge_count() const noexcept { return impl_->edges.size(); }
 SearchResult AnnotatedHierarchy::find(Point start, Point goal, int footprint, const SearchOptions& options) const {
     return impl_->find(start, goal, footprint, options);
+}
+HierarchyPlan AnnotatedHierarchy::plan(Point start, Point goal, int footprint, std::uint64_t budget) const {
+    HierarchyPlan result;
+    result.status = impl_->find(start, goal, footprint, {Algorithm::astar, budget}, &result.waypoints).status;
+    return result;
 }
 
 } // namespace pathlab
