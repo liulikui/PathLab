@@ -48,6 +48,23 @@ Windows 下双击 `build/install/bin/pathlab_lab.exe`。默认浏览器会打开
 
 抽象扩展预算设为零表示不限。回放事件上限设为零时直接显示结果。事件截断后仍能查看完整查询的路径代价、图规模和耗时。底层库接受 4–64 的偶数分区边长，便于小图和单元测试。
 
+### 扩展算法实验
+
+下列入口位于「2D 网格」。单单位实验沿用地形编辑、起终点、碰撞尺寸和逐帧回放。预处理类算法会分别显示预计算和查询时间。
+
+| 算法 | 实现与使用方式 |
+| --- | --- |
+| **JPS+** | 预计算八方向跳跃距离并在查询时截取到目标。每格的距离表约占 16 字节，4096 × 4096 时仅表就约 256 MiB。多次查询时复用 `JpsPlus` 或 C 静态索引句柄。 |
+| **CPD** | 为目标反向生成最短路径方向，再按格子 ID 压缩相邻相同方向。调用 `prepare(goal)` 可提前构建方向表，查询按段查表。C++ 默认缓存最近四个目标。 |
+| **CH、Subgoal Graph** | CH 用有限的见证搜索建立捷径边，查询双向沿收缩顺序向上搜索。Subgoal Graph 从障碍角点建立保持八方向距离的可达边。两者的实验索引支持最多 262,144 格，密集地形也可能达到预计算预算。 |
+| **LPA*、D* Lite** | `IncrementalGridSearch` 或 C 的 `pl_incremental_*` 保留队列和代价。用 `set_blocked` 修改局部地形，D* Lite 还支持 `move_start`。网页当前每次运行从一份新快照开始，连续改图复用需保留库句柄。 |
+| **HAA* 风格** | 多种方形占地共用一份门户拓扑，每条边保留各占地尺寸的合法代价。构建时用每种尺寸的 HPA* 索引生成标注，查询按尺寸细化。当前使用二维障碍格，改图后重建快照。 |
+| **Theta*** | 用保守视线检查连接可见的单元格中心，返回折线路径。直线段代价按每格 10 单位计算，欧氏长度向上取整。 |
+| **Anya／Polyanya 风格区间搜索** | 前者使用横向自由栅格条带，后者默认合并重复条带，也可通过库传入凸多边形导航网格。搜索状态包含门户上的可见区间和当前拐点。两种模式共享区间求解器，界面显示几何长度。该模块允许接触边界，使用浮点几何，可用于可视化和独立几何查询。 |
+| **时空预约、PIBT、LaCAM** | 在「多单位起终点」每行输入 `起点X 起点Y 终点X 终点Y 碰撞边长`，最多 16 个单位。时空预约按输入顺序预约未来移动，PIBT 用优先级继承与回退选下一步，LaCAM 用惰性约束扩展联合状态。三者都会检查矩形占地的扫掠碰撞。达到预算时可能无法让所有单位到达，适合单独观察拥堵案例。 |
+
+原生库提供 `JpsPlus`、`CompressedPathDatabase`、`ContractionHierarchy`、`SubgoalGraph`、`AnnotatedHierarchy`、`IncrementalGridSearch`、`NavigationMesh` 和 `plan_agents`。C ABI 的入口及句柄生命周期见 [pathlab.h](include/pathlab/pathlab.h)。RTS 的原有帧同步和移动策略继续使用已有入口。
+
 ## RTS 与联机
 
 ### 操作和碰撞
@@ -206,10 +223,14 @@ Start-Process .\build\install\bin\pathlab_lab.exe -ArgumentList '--full' -Wait -
 | **A\*** · Hart、Nilsson、Raphael，1968。[A Formal Basis for the Heuristic Determination of Minimum Cost Paths](https://ai.stanford.edu/~nilsson/OnlinePubs-Nils/PublishedPapers/astar.pdf) | 用已走代价和启发式排序，以少于无启发式搜索的工作量寻找路径。它也是局部修复与代价对比的基准。 |
 | **Dijkstra** · Dijkstra，1959。[A note on two problems in connexion with graphs](https://link.springer.com/article/10.1007/BF01386390) | 提供无启发式的距离基准。流场将距离传播的起点放在公共目标，从而让多个起点复用同一份距离与方向。 |
 | **JPS** · Harabor、Grastien，2011。[Online Graph Pruning for Pathfinding on Grid Maps](https://ojs.aaai.org/index.php/AAAI/article/download/7994/7853) | 利用均匀网格中等价路线的对称性跳过中间格，减少堆操作。适合需要精确路径代价的二维大图。 |
+| **JPS+** · Harabor、Grastien，2014。[Improving Jump Point Search](https://www.harabor.net/data/papers/harabor-grastien-icaps14.pdf) | 把重复的跳点扫描移到静态预处理阶段，用于对照时间和额外内存。 |
+| **CPD** · Botea，2012。[Fast, Optimal Pathfinding with Compressed Path Databases](https://research.ibm.com/publications/fast-optimal-pathfinding-with-compressed-path-databases) | 压缩第一步方向，用于观测反复查询同一批目标时的低延迟查表。 |
+| **Subgoal Graph、CH** · Uras、Koenig，2018。[Understanding Subgoal Graphs by Augmenting Contraction Hierarchies](https://www.ijcai.org/proceedings/2018/209) | 分别展示如何利用网格障碍角点或收缩时产生的捷径边减少查询图规模。 |
 | **HPA\*** · Botea、Müller、Schaeffer，2004。[Near Optimal Hierarchical Path-Finding（作者存档）](https://drive.google.com/file/d/1xsFg9THpG_T65OsRHsp6R5PFi9phIPdT/view?usp=drive_link) · [作者论文列表](https://sites.google.com/ualberta.ca/jonathanschaeffer/publications/artificial-intelligence) | 缓存分区入口之间的局部代价，反复查询时可在小得多的抽象图上规划。RTS 再逐段调用局部细化。 |
 | **MMA** · Sturtevant，2007。[Memory-Efficient Abstractions for Pathfinding](https://sites.ualberta.ca/~nathanst/papers/mmabstraction.pdf) | 用每个分区内的连通区域代表点压缩抽象图。节点更少适合大地图反复查询，选定的跨区口会影响绕行长度。 |
 | **ALT** · Goldberg、Harrelson，2005。[Computing the Shortest Path: A* Search Meets Graph Theory](https://www.microsoft.com/en-us/research/wp-content/uploads/2005/01/soda05.pdf) | 大型 RTS 地图的 MMA 索引预计算地标距离，用三角不等式引导搜索绕墙。地标计算放在地图加载期，可供多次指令复用。 |
-| **Theta\*** · Daniel、Nash、Koenig、Felner，2010。[Theta*: Any-Angle Path Planning on Grids](https://arxiv.org/abs/1401.3843) | 采用文中讨论的视线后处理思路。能直达的阶段跳过搜索，已细化的路线尝试通过视线捷径减少折线。 |
+| **Theta\*** · Daniel、Nash、Koenig、Felner，2010。[Theta*: Any-Angle Path Planning on Grids](https://arxiv.org/abs/1401.3843) | 二维实验在扩展邻居时检查父节点视线。RTS 的阶段直达与捷径也复用占地检查。 |
+| **Anya、Polyanya** · Harabor 等，2016。Cui 等，2017。[Optimal Any-Angle Pathfinding in Practice](https://doi.org/10.1613/jair.5007) · [Compromise-free Pathfinding on a Navigation Mesh](https://www.ijcai.org/proceedings/2017/70) | 从论文采用以可见区间和拐点为状态的思路，用同一求解器对照条带栅格与凸多边形导航网格。 |
 | **网格射线遍历** · Amanatides、Woo，1987。[A Fast Voxel Traversal Algorithm for Ray Tracing](https://www.eecs.yorku.ca/~amana/research/grid.pdf#page=1) | 参考按边界穿越顺序检查经过网格的方法。实现用整数比较，并额外验证实际采样步的单位占地和斜角通行。 |
 | **网格路径拉绳** · Han、Uras、Koenig，2020。[Toward a String-Pulling Approach to Path Smoothing on Grid Graphs](https://idm-lab.org/bib/abstracts/Koen20n.html) | 为削减空地中的多余转向提供对照。PathLab 采用带预算的局部视线捷径，适应原有的整数步进和碰撞校验。 |
 
@@ -218,12 +239,13 @@ Start-Process .\build\install\bin\pathlab_lab.exe -ArgumentList '--full' -Wait -
 | 方法和文献 | 对 PathLab 的启发或对照价值 |
 | --- | --- |
 | **WHCA\*** · Silver，2005。[Cooperative Pathfinding](https://ojs.aaai.org/index.php/AIIDE/article/view/18726) | 参考时空预约和短窗口思想。PathLab 把等待和预约集中在跨区窄口，并提供固定四步的局部预测。 |
-| **PIBT** · Okumura、Machida、Défago、Tamura，2019。[Priority Inheritance with Backtracking for Iterative Multi-agent Path Finding](https://ijcai.org/proceedings/2019/76) | 为逐步让行和拥堵优先级提供对照。PathLab 的窄口按等待顺序预约，短时避让使用有限预测。 |
+| **PIBT** · Okumura、Machida、Défago、Tamura，2019。[Priority Inheritance with Backtracking for Iterative Multi-agent Path Finding](https://ijcai.org/proceedings/2019/76) | 让阻挡前进的单位暂时继承优先级，并在候选移动冲突时回退。实验版还检查方形占地的移动扫掠。 |
+| **LaCAM** · Okumura，2023。[LaCAM: Search-Based Algorithm for Quick Multi-Agent Pathfinding](https://ojs.aaai.org/index.php/AAAI/article/view/26377) | 惰性展开下一帧的联合位置约束，用于对照逐步避让在可行性和搜索开销上的差异。 |
 | **LA-MAPF** · Li 等，2019。[Multi-Agent Path Finding for Large Agents](https://cdn.aaai.org/ojs/4756/4756-13-7795-1-10-20190707.pdf) | 说明多格单位需要处理形状重叠。PathLab 检查完整方形占地和移动中的扫掠相交，可对照论文的多约束搜索器。 |
 | **RHCR** · Li 等，2021。[Lifelong Multi-Agent Path Finding in Large-Scale Warehouses](https://arxiv.org/abs/2005.07371) | 为持续接收移动指令时的滚动窗口调度提供对照。可用于比较不同查看窗口对运算开销和通行率的影响。 |
-| **HAA\*** · Harabor、Botea，2008。[Hierarchical Path Planning for Multi-Size Agents in Heterogeneous Environments](https://www.harabor.net/data/papers/harabor-botea-cig08.pdf) | 同一张抽象图可用通行标注服务不同尺寸和能力的单位。可作为 PathLab 按移动层和占地分别建索引时的内存对照。 |
+| **HAA\*** · Harabor、Botea，2008。[Hierarchical Path Planning for Multi-Size Agents in Heterogeneous Environments](https://www.harabor.net/data/papers/harabor-botea-cig08.pdf) | 二维实验共用门户拓扑并为边添加尺寸通行标注，可与 RTS 按移动层和占地分别建索引对照。 |
 | **MRA\*** · Du、Islam、Likhachev，2020。[Multi-Resolution A*](https://cdn.aaai.org/ojs/18532/18532-77-22048-1-2-20210717.pdf) | 通过并行考虑多种分辨率来应对窄路与开阔区。可用于对照固定分区的 HPA* 和 MMA 在不同地图上的路径质量与开销。 |
-| **D\* Lite** · Koenig、Likhachev，2002。[D* Lite](https://publications.ri.cmu.edu/d-lite) | 复用先前搜索状态，适合比较频繁局部改图的开销。PathLab 当前会刷新对应索引，并单独处理动态单位占位。 |
+| **LPA\*、D\* Lite** · Koenig、Likhachev，2002。[D* Lite](https://publications.ri.cmu.edu/d-lite) | 复用搜索队列和代价以修补局部地形变化，D* Lite 支持在同一查询中移动起点。 |
 | **ORCA** · van den Berg、Guy、Lin、Manocha，2011。[Reciprocal n-body Collision Avoidance](https://gamma.cs.unc.edu/ORCA/publications/ORCA.pdf#page=1) | 用连续速度选择来避让，适合对照更平滑的连续运动方案。PathLab 当前用整数占格、预约与扫掠检测维持确定性。 |
 
 ### 游戏操作与导航资料
