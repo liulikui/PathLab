@@ -13,6 +13,12 @@ typedef struct pl_result pl_result;
 typedef struct pl_hierarchy pl_hierarchy;
 typedef struct pl_rts_map pl_rts_map;
 typedef struct pl_squad pl_squad;
+typedef struct pl_static_index pl_static_index;
+typedef struct pl_incremental pl_incremental;
+typedef struct pl_annotated pl_annotated;
+typedef struct pl_multi_result pl_multi_result;
+typedef struct pl_navigation_mesh pl_navigation_mesh;
+typedef struct pl_continuous_result pl_continuous_result;
 
 typedef struct {
     void* (*allocate)(size_t bytes, size_t alignment, void* user);
@@ -29,7 +35,10 @@ int pl_set_allocator(const pl_allocator* allocator);
 int pl_get_memory_usage(pl_memory_kind kind, pl_memory_usage* output);
 
 typedef struct { int32_t x, y, z; } pl_point;
-typedef enum { PL_ASTAR, PL_DIJKSTRA, PL_JPS, PL_FLOW } pl_algorithm;
+typedef enum {
+    PL_ASTAR, PL_DIJKSTRA, PL_JPS, PL_FLOW, PL_THETA, PL_JPS_PLUS, PL_LPA, PL_DSTAR_LITE, PL_CPD,
+    PL_CONTRACTION, PL_SUBGOAL
+} pl_algorithm;
 typedef enum { PL_UNREACHABLE, PL_FOUND, PL_BUDGET_EXHAUSTED } pl_search_status;
 typedef enum { PL_DISCOVER, PL_EXPAND, PL_SCAN, PL_JUMP, PL_ABSTRACT_DISCOVER, PL_ABSTRACT_EXPAND, PL_REFINE } pl_event_type;
 typedef enum { PL_HPA, PL_MMA } pl_abstraction;
@@ -78,6 +87,48 @@ size_t pl_hierarchy_node_count(const pl_hierarchy* hierarchy);
 size_t pl_hierarchy_edge_count(const pl_hierarchy* hierarchy);
 pl_result* pl_hierarchy_search(const pl_hierarchy* hierarchy, pl_point start, pl_point goal,
                                uint64_t max_abstract_expansions, pl_event_fn event, void* user);
+
+/* Reusable snapshot for PL_JPS_PLUS, PL_CPD, PL_CONTRACTION or PL_SUBGOAL. */
+pl_static_index* pl_static_index_create(const pl_grid* grid, pl_algorithm algorithm);
+int pl_static_index_prepare(pl_static_index* index, pl_point goal);
+pl_result* pl_static_index_search(pl_static_index* index, pl_point start, pl_point goal, const pl_options* options);
+void pl_static_index_destroy(pl_static_index* index);
+
+pl_incremental* pl_incremental_create(const pl_grid* grid, pl_point start, pl_point goal, pl_algorithm algorithm);
+int pl_incremental_set_blocked(pl_incremental* search, pl_point point, int blocked);
+int pl_incremental_move_start(pl_incremental* search, pl_point point);
+pl_result* pl_incremental_search(pl_incremental* search, const pl_options* options);
+void pl_incremental_destroy(pl_incremental* search);
+
+pl_annotated* pl_annotated_create(const pl_grid* grid, const int32_t* footprints, size_t count,
+                                  const pl_hierarchy_options* options);
+pl_result* pl_annotated_search(const pl_annotated* index, pl_point start, pl_point goal, int32_t side,
+                               const pl_options* options);
+void pl_annotated_destroy(pl_annotated* index);
+
+typedef enum { PL_MULTI_PIBT, PL_MULTI_LACAM, PL_MULTI_RESERVATION } pl_multi_algorithm;
+typedef struct { pl_point start, goal; int32_t footprint_side; } pl_multi_agent;
+typedef struct { pl_multi_algorithm algorithm; uint64_t max_iterations, max_assignments; } pl_multi_options;
+pl_multi_result* pl_plan_agents(const pl_grid* grid, const pl_multi_agent* agents, size_t count,
+                                 const pl_multi_options* options);
+pl_search_status pl_multi_status(const pl_multi_result* result);
+size_t pl_multi_frame_count(const pl_multi_result* result);
+int pl_multi_position_at(const pl_multi_result* result, size_t frame, size_t agent, pl_point* output);
+void pl_multi_result_destroy(pl_multi_result* result);
+
+typedef struct { double x, y; } pl_navigation_point;
+pl_navigation_mesh* pl_navigation_mesh_from_grid(const pl_grid* clearance, int merge_rows);
+/* offsets has polygon_count + 1 entries, starting at 0 and ending at index_count. */
+pl_navigation_mesh* pl_navigation_mesh_create(const pl_navigation_point* vertices, size_t vertex_count,
+  const size_t* indices, size_t index_count, const size_t* offsets, size_t polygon_count);
+pl_continuous_result* pl_navigation_search(const pl_navigation_mesh* mesh, pl_navigation_point start,
+                                           pl_navigation_point goal, uint64_t budget);
+void pl_navigation_mesh_destroy(pl_navigation_mesh* mesh);
+pl_search_status pl_continuous_status(const pl_continuous_result* result);
+double pl_continuous_length(const pl_continuous_result* result);
+size_t pl_continuous_path_size(const pl_continuous_result* result);
+int pl_continuous_path_at(const pl_continuous_result* result, size_t index, pl_navigation_point* output);
+void pl_continuous_result_destroy(pl_continuous_result* result);
 
 typedef struct { uint8_t height, ramp, ground_blocked, air_blocked; } pl_tile;
 typedef struct { int32_t id; pl_point position; pl_layer layer; int32_t radius; int32_t footprint_side; } pl_unit;

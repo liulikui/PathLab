@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -160,6 +161,107 @@ void hierarchy_options_test() {
     const Hierarchy regions(grid, Abstraction::mma, settings);
     check_path(grid, regions.find(start, goal, 0, trace_origin(centroid)));
     require(centroid != sector_center, "MMA representative option did not affect the abstract origin");
+}
+
+void grid_algorithm_extensions() {
+    const Point source{1, 1}, target{27, 19};
+    Grid grid(30, 22);
+    const auto theta = search(grid, source, target, {Algorithm::theta});
+    require(theta.status == SearchStatus::found && theta.path.size() == 2 && theta.cost == 317,
+            "Theta* did not return the visible segment");
+
+    IncrementalGridSearch lpa(grid, source, target, Algorithm::lpa);
+    IncrementalGridSearch dstar(grid, source, target, Algorithm::dstar_lite);
+    require(lpa.find({Algorithm::lpa, 2}).status == SearchStatus::budget_exhausted,
+            "LPA* ignored the expansion budget");
+    std::uint32_t seed = 2330439047;
+    auto rng = [&] { return seed = seed * 1664525u + 1013904223u; };
+    for (int i = 0; i < 120; ++i) {
+        const auto id = static_cast<Cell>((rng() >> 10) % grid.size());
+        if (id != grid.id(source) && id != grid.id(target)) {
+            const auto point = grid.point(id);
+            const auto block = grid.open(id);
+            grid.set_blocked(point, block);
+            lpa.set_blocked(point, block);
+            dstar.set_blocked(point, block);
+        }
+        const auto alternate = grid.point((rng() >> 10) % grid.size());
+        const auto start = grid.open(grid.id(alternate)) ? alternate : source;
+        dstar.move_start(start);
+        const auto exact = search(grid, start, target);
+        const JpsPlus jump(grid);
+        CompressedPathDatabase database(grid, 2);
+        database.prepare(target);
+        const auto incremental = dstar.find();
+        const auto cached_jump = jump.find(start, target);
+        const auto compressed = database.find(start, target);
+        const auto subgoal = SubgoalGraph(grid).find(start, target);
+        const auto contraction = i % 10 ? exact : ContractionHierarchy(grid).find(start, target);
+        for (const auto* candidate : {&incremental, &cached_jump, &compressed, &subgoal, &contraction}) {
+            require(candidate->status == exact.status && candidate->cost == exact.cost,
+                    "An exact grid search disagreed with A*");
+            if (candidate->status == SearchStatus::found) check_path(grid, *candidate);
+        }
+        const auto original = search(grid, source, target);
+        const auto repaired = lpa.find();
+        require(original.status == repaired.status && original.cost == repaired.cost,
+                "LPA* disagreed with A* after a terrain edit");
+        if (repaired.status == SearchStatus::found) check_path(grid, repaired);
+    }
+    require(lpa.find().stats.expanded == 0, "LPA* did not retain its completed search");
+    require(dstar.find().stats.expanded == 0, "D* Lite did not retain its completed search");
+}
+
+void annotated_and_multi_agent_tests() {
+    Grid partition(32, 32);
+    for (int y = 0; y < 32; ++y) if (y != 15 && y != 16) partition.set_blocked({15, y});
+    const AnnotatedHierarchy shared(partition, {1, 2, 3}, HierarchyOptions{8});
+    for (int size = 1; size <= 3; ++size) {
+        const auto route = shared.find({4, 15}, {25, 15}, size);
+        require((route.status == SearchStatus::found) == (size < 3), "Annotated portal ignored agent footprint");
+        if (size < 3) check_path(partition.with_footprint(size), route);
+    }
+
+    Grid open(16, 12);
+    const std::vector<MultiAgentRequest> agents{{{3, 5}, {11, 5}, 2}, {{11, 5}, {3, 5}, 2}};
+    for (const auto algorithm : {MultiAgentAlgorithm::pibt, MultiAgentAlgorithm::lacam, MultiAgentAlgorithm::reservation}) {
+        const auto route = plan_agents(open, agents, {algorithm});
+        require(route.status == SearchStatus::found, "Cooperative planner did not swap units");
+        for (std::size_t tick = 1; tick < route.frames.size(); ++tick) {
+            const auto& from = route.frames[tick - 1];
+            const auto& to = route.frames[tick];
+            for (const int fraction : {0, 1, 2, 3, 4}) {
+                const auto dx = (4 - fraction) * (from[0].x - from[1].x) + fraction * (to[0].x - to[1].x);
+                const auto dy = (4 - fraction) * (from[0].y - from[1].y) + fraction * (to[0].y - to[1].y);
+                require(std::max(std::abs(dx), std::abs(dy)) >= 8, "Cooperative movement overlapped");
+            }
+        }
+    }
+    for (int y = 0; y < 9; ++y) open.set_blocked({7, y});
+    const auto detour = plan_agents(open, {{{3, 2}, {11, 2}, 1}}, {MultiAgentAlgorithm::pibt, 64, 2048});
+    require(detour.status == SearchStatus::found && detour.frames.size() > 8,
+            "PIBT could not follow obstacle-aware distances around a wall");
+}
+
+void navigation_mesh_tests() {
+    Grid map(10, 6);
+    for (int y = 1; y <= 3; ++y) map.set_blocked({4, y});
+    const auto expected = std::hypot(2.5, 1.5) + 1 + std::hypot(3.5, 1.5);
+    for (bool merge_rows : {false, true}) {
+        const auto mesh = NavigationMesh::from_grid(map, merge_rows);
+        const auto route = mesh.find({1.5, 2.5}, {8.5, 2.5});
+        require(route.status == SearchStatus::found && std::abs(route.length - expected) < 1e-8,
+                "Interval search missed the shortest route around a rectangular obstacle");
+    }
+    Grid corner(2, 2);
+    corner.set_blocked({0, 1});
+    corner.set_blocked({1, 0});
+    require(NavigationMesh::from_grid(corner).find({.5, .5}, {1.5, 1.5}).status == SearchStatus::unreachable,
+            "Interval search crossed a diagonal-only contact");
+    const NavigationMesh mesh({{0, 0}, {4, 0}, {4, 4}, {0, 4}}, {{0, 1, 2}, {0, 2, 3}});
+    const auto direct = mesh.find({3, 1}, {1, 3});
+    require(direct.status == SearchStatus::found && direct.path.size() == 2 && std::abs(direct.length - std::sqrt(8.0)) < 1e-8,
+            "Interval search missed a visible path across a slanted portal");
 }
 
 void collision_tests() {
@@ -785,6 +887,9 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         allocator_test();
         grid_tests();
         hierarchy_options_test();
+        grid_algorithm_extensions();
+        annotated_and_multi_agent_tests();
+        navigation_mesh_tests();
         collision_tests();
         group_move_test();
         mixed_formation_test();

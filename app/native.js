@@ -1,4 +1,5 @@
-const algorithmIds = ['astar', 'dijkstra', 'jps', 'flow', 'hpa', 'mma'];
+const algorithmIds = ['astar', 'dijkstra', 'jps', 'flow', 'hpa', 'mma', 'theta', 'jps-plus', 'lpa', 'dstar-lite',
+  'cpd', 'ch', 'subgoal', 'haa', 'anya', 'polyanya'];
 const xyz = ({ x, y, z = 0 }) => [x, y, z];
 
 async function request(body, path = '/api/native', keepalive = false) {
@@ -11,6 +12,9 @@ async function request(body, path = '/api/native', keepalive = false) {
 }
 
 export function searchNative({ grid, start, goal }, algorithm, settings) {
+  if ((algorithm === 'ch' || algorithm === 'subgoal') && grid.size > 262144) {
+    return Promise.reject(Error('当前预计算实验支持最多 262,144 格，请缩小地图'));
+  }
   const id = algorithmIds.indexOf(algorithm);
   if (grid.depth === 1) {
     const header = [5, grid.width, grid.height, id, ...xyz(start), ...xyz(goal),
@@ -21,6 +25,12 @@ export function searchNative({ grid, start, goal }, algorithm, settings) {
   const blocked = [...grid.obstacles()];
   return request([0, grid.width, grid.height, grid.depth, algorithmIds.indexOf(algorithm),
     ...xyz(start), ...xyz(goal), blocked.length, ...blocked]);
+}
+
+export function searchAgentsNative(grid, algorithm, agents) {
+  const header = [8, grid.width, grid.height, ['pibt', 'lacam', 'reservation'].indexOf(algorithm), agents.length,
+    ...agents.flatMap(([x, y, gx, gy, side]) => [x, y, 0, gx, gy, 0, side])].join(' ');
+  return request(new Blob([header, ' ', grid.blocked], { type: 'application/octet-stream' }));
 }
 
 export function encodeRtsScenario({ grid, goal, rts, buildings, units, algorithm, movement, avoidance = 0, settings }) {

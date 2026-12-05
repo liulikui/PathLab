@@ -417,6 +417,8 @@ void serve_request(SOCKET client, Session& session) {
                 output.exceptions(std::ios::badbit | std::ios::failbit);
                 pathlab_demo(input, output);
                 return respond(client, "200 OK", json, response.data);
+            } catch (const std::length_error&) {
+                return respond(client, "422 Unprocessable Content", json, "{\"error\":\"预计算达到容量预算，请缩小地图或降低障碍密度\"}");
             } catch (const std::exception& error) {
                 const auto message = std::string_view(error.what()) == "Invalid or overlapping unit spawn"
                     ? "{\"error\":\"编组起点空间不足\"}" : "{\"error\":\"原生寻路运行失败\"}";

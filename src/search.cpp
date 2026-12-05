@@ -1,4 +1,5 @@
 #include "pathlab/pathlab.hpp"
+#include "grid_path.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -106,8 +107,8 @@ namespace detail {
 class JumpSearch {
 public:
     JumpSearch(const Grid& grid, Cell goal, SearchStats& stats,
-               const std::function<void(const Event&)>& report, bool trace_scans)
-        : grid_(grid), goal_(goal), stats_(stats), report_(report), trace_scans_(trace_scans) {}
+               const std::function<void(const Event&)>& report, bool trace_scans, const JpsPlus* index = nullptr)
+        : grid_(grid), goal_(goal), stats_(stats), report_(report), trace_scans_(trace_scans), index_(index) {}
 
     Edges edges(Cell cell, Cell parent) const {
         Edges edges;
@@ -149,6 +150,23 @@ public:
 
 private:
     Cell jump(Cell from, int dx, int dy) const {
+        if (index_) {
+            const auto p = grid_.point(from), goal = grid_.point(goal_);
+            const int distance = index_->rays_[(dy + 1) * 3 + dx + 1][from];
+            const int x = goal.x - p.x, y = goal.y - p.y;
+            if (dx && dy && sign(x) == dx && sign(y) == dy) {
+                const int steps = std::min(std::abs(x), std::abs(y));
+                if (steps <= std::abs(distance)) {
+                    const auto turn = grid_.id({p.x + dx * steps, p.y + dy * steps});
+                    if (turn == goal_ || jump(turn, std::abs(x) > steps ? dx : 0,
+                                             std::abs(y) > steps ? dy : 0) == goal_) return turn;
+                }
+            } else if ((!dx || !dy) && (!dx ? x == 0 && sign(y) == dy : y == 0 && sign(x) == dx) &&
+                       std::max(std::abs(x), std::abs(y)) <= std::abs(distance)) {
+                return goal_;
+            }
+            return distance > 0 ? grid_.id({p.x + dx * distance, p.y + dy * distance}) : no_cell;
+        }
         if ((!dx || !dy) && (!report_ || !trace_scans_) && !grid_.rows_.empty()) {
             const auto [cell, scanned] = grid_.jump_ray(from, dx, dy, goal_);
             stats_.scanned += scanned;
@@ -177,6 +195,7 @@ private:
     SearchStats& stats_;
     const std::function<void(const Event&)>& report_;
     bool trace_scans_;
+    const JpsPlus* index_;
 };
 
 } // namespace detail
@@ -207,13 +226,29 @@ void build_path(const Graph& graph, const SearchState& state, Cell root, Cell en
 
 } // namespace
 
-SearchResult search(const Graph& graph, Point start, Point goal, const SearchOptions& options) {
+static Cost euclidean(Point a, Point b, bool round_up) {
+    const std::int64_t dx = a.x - b.x, dy = a.y - b.y;
+    const auto squared = static_cast<std::uint64_t>(100 * (dx * dx + dy * dy));
+    std::uint64_t rest = squared, root = 0, bit = std::uint64_t{1} << 62;
+    while (bit > rest) bit >>= 2;
+    while (bit) {
+        if (rest >= root + bit) { rest -= root + bit; root = (root >> 1) + bit; }
+        else root >>= 1;
+        bit >>= 2;
+    }
+    return static_cast<Cost>(root + (round_up && rest != 0));
+}
+
+static SearchResult run_search(const Graph& graph, Point start, Point goal, const SearchOptions& options,
+                               const JpsPlus* index = nullptr) {
     const auto algorithm = options.algorithm;
     if (algorithm != Algorithm::astar && algorithm != Algorithm::dijkstra &&
-        algorithm != Algorithm::jps && algorithm != Algorithm::flow) throw std::invalid_argument("Unknown algorithm");
+        algorithm != Algorithm::jps && algorithm != Algorithm::flow && algorithm != Algorithm::theta)
+        throw std::invalid_argument("Unknown algorithm");
     const auto* grid = dynamic_cast<const Grid*>(&graph);
-    if (algorithm == Algorithm::jps && (!grid || grid->depth() != 1)) {
-        throw std::invalid_argument("JPS requires a uniform 2D grid");
+    const bool theta = algorithm == Algorithm::theta;
+    if ((theta || algorithm == Algorithm::jps) && (!grid || grid->depth() != 1)) {
+        throw std::invalid_argument("This algorithm requires a uniform 2D grid");
     }
     const bool flow = algorithm == Algorithm::flow;
     const auto from = graph.id(start), to = graph.id(goal);
@@ -223,10 +258,14 @@ SearchResult search(const Graph& graph, Point start, Point goal, const SearchOpt
     SearchState state(graph, grid, flow, result);
     const auto& report = options.on_event;
     std::optional<detail::JumpSearch> jump;
-    if (algorithm == Algorithm::jps) jump.emplace(*grid, end, result.stats, report, options.trace_scans);
+    if (algorithm == Algorithm::jps) jump.emplace(*grid, end, result.stats, report, options.trace_scans, index);
     const bool informed = algorithm == Algorithm::astar || algorithm == Algorithm::jps;
+    const auto heuristic = [&](Cell cell) {
+        return theta ? euclidean(graph.point(cell), goal, false) : informed ? graph.estimate(cell, end) : 0;
+    };
     Frontier frontier;
-    frontier.push({root, 0, informed ? graph.estimate(root, end) : 0});
+    frontier.push({root, 0, heuristic(root)});
+    std::vector<Point> line;
     state.put(root, {0, no_cell});
     if (report) report({EventType::discover, root, no_cell, 0});
     while (!frontier.empty()) {
@@ -244,8 +283,29 @@ SearchResult search(const Graph& graph, Point start, Point goal, const SearchOpt
         if (report) report({EventType::expand, entry.cell, no_cell, entry.cost});
         if (!flow && entry.cell == end) break;
         const auto edges = jump ? jump->edges(entry.cell, record.parent) : graph.neighbors(entry.cell);
-        expand_neighbors(edges, entry, state, frontier,
-                         [&](Cell cell) { return informed ? graph.estimate(cell, end) : 0; }, report);
+        if (!theta) {
+            expand_neighbors(edges, entry, state, frontier, heuristic, report);
+            continue;
+        }
+        for (const auto edge : edges) {
+            const auto point = grid->point(edge.cell);
+            auto parent = entry.cell;
+            auto cost = std::uint64_t(entry.cost) + euclidean(grid->point(parent), point, true);
+            if (record.parent != no_cell) {
+                const auto anchor = grid->point(record.parent);
+                const auto direct = std::uint64_t(state.get(record.parent).cost) + euclidean(anchor, point, true);
+                if (direct <= cost && detail::straight_grid_path(anchor, point, [&](Point a, Point b) {
+                    return grid->neighbor(grid->id(a), b.x - a.x, b.y - a.y) != no_cell;
+                }, line)) {
+                    cost = direct;
+                    parent = record.parent;
+                }
+            }
+            if (cost >= state.get(edge.cell).cost) continue;
+            state.put(edge.cell, {static_cast<Cost>(cost), parent});
+            frontier.push({edge.cell, static_cast<Cost>(cost), heuristic(edge.cell)});
+            if (report) report({EventType::discover, edge.cell, parent, static_cast<Cost>(cost)});
+        }
     }
     if (graph.open(end) && state.get(end).cost != infinite_cost) {
         result.status = SearchStatus::found;
@@ -253,6 +313,55 @@ SearchResult search(const Graph& graph, Point start, Point goal, const SearchOpt
         build_path(graph, state, root, end, flow, jump.has_value(), result.path);
     }
     return result;
+}
+
+JpsPlus::JpsPlus(const Grid& grid) : grid_(grid) {
+    if (grid.depth() != 1 || std::max(grid.width(), grid.height()) > INT16_MAX)
+        throw std::invalid_argument("JPS+ needs a 2D grid with sides at most 32767");
+    const auto ray = [this](int dx, int dy) -> auto& { return rays_[(dy + 1) * 3 + dx + 1]; };
+    const auto build = [&](int dx, int dy) {
+        auto& distances = ray(dx, dy);
+        distances.resize(grid.size());
+        for (int y = dy > 0 ? grid.height() - 1 : 0; y >= 0 && y < grid.height(); y += dy > 0 ? -1 : 1) {
+            for (int x = dx > 0 ? grid.width() - 1 : 0; x >= 0 && x < grid.width(); x += dx > 0 ? -1 : 1) {
+                const auto cell = grid.id({x, y});
+                const auto next = grid.neighbor(cell, dx, dy);
+                if (next == no_cell) continue;
+                bool stop = false;
+                if (dx && dy) stop = ray(dx, 0)[next] > 0 || ray(0, dy)[next] > 0;
+                else for (const auto side : {-1, 1}) {
+                    if (grid.neighbor(next, side * dy, side * dx) != no_cell &&
+                        grid.neighbor(cell, side * dy, side * dx) == no_cell) stop = true;
+                }
+                const int after = distances[next];
+                distances[cell] = static_cast<std::int16_t>(stop ? 1 : after > 0 ? after + 1 : after - 1);
+            }
+        }
+    };
+    for (const auto sign : {-1, 1}) { build(sign, 0); build(0, sign); }
+    for (const auto dy : {-1, 1}) for (const auto dx : {-1, 1}) build(dx, dy);
+}
+
+SearchResult JpsPlus::find(Point start, Point goal, const SearchOptions& options) const {
+    auto query = options;
+    query.algorithm = Algorithm::jps;
+    return run_search(grid_, start, goal, query, this);
+}
+
+SearchResult search(const Graph& graph, Point start, Point goal, const SearchOptions& options) {
+    const auto algorithm = options.algorithm;
+    if (algorithm == Algorithm::lpa || algorithm == Algorithm::dstar_lite ||
+        algorithm == Algorithm::jps_plus || algorithm == Algorithm::cpd || algorithm == Algorithm::contraction ||
+        algorithm == Algorithm::subgoal) {
+        const auto* grid = dynamic_cast<const Grid*>(&graph);
+        if (!grid) throw std::invalid_argument("This algorithm requires a 2D grid");
+        if (algorithm == Algorithm::jps_plus) return JpsPlus(*grid).find(start, goal, options);
+        if (algorithm == Algorithm::cpd) return CompressedPathDatabase(*grid).find(start, goal, options);
+        if (algorithm == Algorithm::contraction) return ContractionHierarchy(*grid).find(start, goal, options);
+        if (algorithm == Algorithm::subgoal) return SubgoalGraph(*grid).find(start, goal, options);
+        return IncrementalGridSearch(*grid, start, goal, algorithm).find(options);
+    }
+    return run_search(graph, start, goal, options);
 }
 
 } // namespace pathlab

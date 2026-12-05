@@ -3,12 +3,19 @@
 
 #include <cstdio>
 #include <stdexcept>
+#include <variant>
 
 namespace pl = pathlab;
 
 struct pl_grid { pl::Grid value; };
 struct pl_result { pl::SearchResult value; };
 struct pl_hierarchy { pl::Hierarchy value; };
+struct pl_static_index { std::variant<pl::JpsPlus, pl::CompressedPathDatabase, pl::ContractionHierarchy, pl::SubgoalGraph> value; };
+struct pl_incremental { pl::IncrementalGridSearch value; };
+struct pl_annotated { pl::AnnotatedHierarchy value; };
+struct pl_multi_result { pl::MultiAgentResult value; };
+struct pl_navigation_mesh { pl::NavigationMesh value; };
+struct pl_continuous_result { pl::ContinuousRoute value; };
 struct pl_rts_map { std::shared_ptr<pl::RtsMap> value; };
 struct pl_squad {
     std::shared_ptr<pl::RtsMap> map;
@@ -138,6 +145,132 @@ pl_result* pl_hierarchy_search(const pl_hierarchy* hierarchy, pl_point start, pl
         return new pl_result{checked(hierarchy).value.find(convert(start), convert(goal), budget, event_hook(event, user))};
     });
 }
+pl_static_index* pl_static_index_create(const pl_grid* grid, pl_algorithm algorithm) {
+    return guarded<pl_static_index*>(nullptr, [&] {
+        const auto& map = checked(grid).value;
+        switch (algorithm) {
+            case PL_JPS_PLUS: return new pl_static_index{pl::JpsPlus(map)};
+            case PL_CPD: return new pl_static_index{pl::CompressedPathDatabase(map)};
+            case PL_CONTRACTION: return new pl_static_index{pl::ContractionHierarchy(map)};
+            case PL_SUBGOAL: return new pl_static_index{pl::SubgoalGraph(map)};
+            default: throw std::invalid_argument("Invalid static index algorithm");
+        }
+    });
+}
+int pl_static_index_prepare(pl_static_index* index, pl_point goal) {
+    return guarded(0, [&] {
+        if (auto* cpd = std::get_if<pl::CompressedPathDatabase>(&checked(index).value)) cpd->prepare(convert(goal));
+        return 1;
+    });
+}
+pl_result* pl_static_index_search(pl_static_index* index, pl_point start, pl_point goal, const pl_options* options) {
+    return guarded<pl_result*>(nullptr, [&] {
+        return std::visit([&](auto& value) {
+            return new pl_result{value.find(convert(start), convert(goal), options_from(options))};
+        }, checked(index).value);
+    });
+}
+void pl_static_index_destroy(pl_static_index* index) { delete index; }
+
+pl_incremental* pl_incremental_create(const pl_grid* grid, pl_point start, pl_point goal, pl_algorithm algorithm) {
+    return guarded<pl_incremental*>(nullptr, [&] {
+        return new pl_incremental{pl::IncrementalGridSearch(checked(grid).value, convert(start), convert(goal),
+                                                          static_cast<pl::Algorithm>(algorithm))};
+    });
+}
+int pl_incremental_set_blocked(pl_incremental* search, pl_point point, int blocked) {
+    return guarded(0, [&] { checked(search).value.set_blocked(convert(point), blocked != 0); return 1; });
+}
+int pl_incremental_move_start(pl_incremental* search, pl_point point) {
+    return guarded(0, [&] { checked(search).value.move_start(convert(point)); return 1; });
+}
+pl_result* pl_incremental_search(pl_incremental* search, const pl_options* options) {
+    return guarded<pl_result*>(nullptr, [&] { return new pl_result{checked(search).value.find(options_from(options))}; });
+}
+void pl_incremental_destroy(pl_incremental* search) { delete search; }
+
+pl_annotated* pl_annotated_create(const pl_grid* grid, const int32_t* footprints, size_t count,
+                                  const pl_hierarchy_options* options) {
+    return guarded<pl_annotated*>(nullptr, [&] {
+        if (!footprints || !count || count > 7) throw std::invalid_argument("Invalid footprint profiles");
+        return new pl_annotated{pl::AnnotatedHierarchy(checked(grid).value, {footprints, footprints + count},
+                                  convert(options ? *options : pl_hierarchy_default_options()))};
+    });
+}
+pl_result* pl_annotated_search(const pl_annotated* index, pl_point start, pl_point goal, int32_t side,
+                               const pl_options* options) {
+    return guarded<pl_result*>(nullptr, [&] {
+        return new pl_result{checked(index).value.find(convert(start), convert(goal), side, options_from(options))};
+    });
+}
+void pl_annotated_destroy(pl_annotated* index) { delete index; }
+
+pl_multi_result* pl_plan_agents(const pl_grid* grid, const pl_multi_agent* agents, size_t count,
+                                 const pl_multi_options* options) {
+    return guarded<pl_multi_result*>(nullptr, [&] {
+        if (!agents || !count || count > 16) throw std::invalid_argument("Invalid MAPF agents");
+        std::vector<pl::MultiAgentRequest> requests;
+        for (size_t i = 0; i < count; ++i)
+            requests.push_back({convert(agents[i].start), convert(agents[i].goal), agents[i].footprint_side});
+        const auto config = options ? pl::MultiAgentOptions{static_cast<pl::MultiAgentAlgorithm>(options->algorithm),
+                                         options->max_iterations, options->max_assignments} : pl::MultiAgentOptions{};
+        return new pl_multi_result{pl::plan_agents(checked(grid).value, requests, config)};
+    });
+}
+pl_search_status pl_multi_status(const pl_multi_result* result) {
+    return result ? static_cast<pl_search_status>(result->value.status) : PL_UNREACHABLE;
+}
+size_t pl_multi_frame_count(const pl_multi_result* result) { return result ? result->value.frames.size() : 0; }
+int pl_multi_position_at(const pl_multi_result* result, size_t frame, size_t agent, pl_point* output) {
+    if (!output || frame >= pl_multi_frame_count(result) || agent >= result->value.frames[frame].size()) return 0;
+    *output = convert(result->value.frames[frame][agent]);
+    return 1;
+}
+void pl_multi_result_destroy(pl_multi_result* result) { delete result; }
+
+pl_navigation_mesh* pl_navigation_mesh_from_grid(const pl_grid* clearance, int merge_rows) {
+    return guarded<pl_navigation_mesh*>(nullptr, [&] {
+        return new pl_navigation_mesh{pl::NavigationMesh::from_grid(checked(clearance).value, merge_rows != 0)};
+    });
+}
+pl_navigation_mesh* pl_navigation_mesh_create(const pl_navigation_point* vertices, size_t vertex_count,
+  const size_t* indices, size_t index_count, const size_t* offsets, size_t polygon_count) {
+    return guarded<pl_navigation_mesh*>(nullptr, [&] {
+        if (!vertices || !indices || !offsets || !polygon_count || offsets[0] != 0 || offsets[polygon_count] != index_count)
+            throw std::invalid_argument("Invalid navigation mesh buffers");
+        std::vector<pl::NavigationPoint> points;
+        std::vector<std::vector<size_t>> polygons;
+        points.reserve(vertex_count);
+        polygons.reserve(polygon_count);
+        for (size_t i = 0; i < vertex_count; ++i) points.push_back({vertices[i].x, vertices[i].y});
+        for (size_t i = 0; i < polygon_count; ++i) {
+            if (offsets[i] > offsets[i + 1] || offsets[i + 1] > index_count)
+                throw std::invalid_argument("Invalid polygon offset");
+            polygons.emplace_back(indices + offsets[i], indices + offsets[i + 1]);
+        }
+        return new pl_navigation_mesh{pl::NavigationMesh(points, polygons)};
+    });
+}
+pl_continuous_result* pl_navigation_search(const pl_navigation_mesh* mesh, pl_navigation_point start,
+                                          pl_navigation_point goal, uint64_t budget) {
+    return guarded<pl_continuous_result*>(nullptr, [&] {
+        return new pl_continuous_result{checked(mesh).value.find({start.x, start.y}, {goal.x, goal.y}, budget)};
+    });
+}
+void pl_navigation_mesh_destroy(pl_navigation_mesh* mesh) { delete mesh; }
+pl_search_status pl_continuous_status(const pl_continuous_result* result) {
+    return result ? static_cast<pl_search_status>(result->value.status) : PL_UNREACHABLE;
+}
+double pl_continuous_length(const pl_continuous_result* result) { return result ? result->value.length : 0; }
+size_t pl_continuous_path_size(const pl_continuous_result* result) { return result ? result->value.path.size() : 0; }
+int pl_continuous_path_at(const pl_continuous_result* result, size_t index, pl_navigation_point* output) {
+    if (!output || index >= pl_continuous_path_size(result)) return 0;
+    const auto point = result->value.path[index];
+    *output = {point.x, point.y};
+    return 1;
+}
+void pl_continuous_result_destroy(pl_continuous_result* result) { delete result; }
+
 pl_rts_map* pl_rts_create(int32_t width, int32_t height) {
     return guarded<pl_rts_map*>(nullptr, [&] { return new pl_rts_map{std::make_shared<pl::RtsMap>(width, height)}; });
 }

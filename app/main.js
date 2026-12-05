@@ -1,4 +1,4 @@
-import { searchNative, startNativeRts, stepNativeRts, closeNativeRts } from './native.js';
+import { searchNative, searchAgentsNative, startNativeRts, stepNativeRts, closeNativeRts } from './native.js';
 import { makeTerrain, resizeTerrain, randomTerrain } from './terrain.js';
 import { TileMap } from './map-model.js';
 import { makeMinimap } from './minimap.js';
@@ -25,6 +25,13 @@ const algorithms = [
   ['astar', 'A*', '启发式搜索'], ['dijkstra', 'Dijkstra', '最短路径'],
   ['jps', 'JPS', '跳点搜索'], ['flow', '流场', '目标反向传播'],
   ['hpa', 'HPA*', '入口抽象'], ['mma', 'MMA', '连通区抽象'],
+  ['theta', 'Theta*', '任意角度'], ['jps-plus', 'JPS+', '预计算跳点'],
+  ['lpa', 'LPA*', '增量搜索'], ['dstar-lite', 'D* Lite', '移动起点重规划'],
+  ['cpd', 'CPD', '压缩方向表'],
+  ['ch', 'CH', '收缩层次'], ['subgoal', 'Subgoal Graph', '障碍角点图'], ['haa', 'HAA*', '多尺寸门户'],
+  ['anya', 'Anya 风格', '横向栅格区间'], ['polyanya', 'Polyanya 风格', '导航网格区间'],
+  ['pibt', 'PIBT', '优先级继承'], ['lacam', 'LaCAM', '多单位联合搜索'],
+  ['reservation', '时空预约', '优先级与时间步'],
 ];
 const baseBrushes = [['wall', '障碍'], ['erase', '擦除'], ['start', '设起点'], ['goal', '设终点']];
 const rtsBrushes = [['block-all', '实体墙'], ['wall', '地面阻挡'], ['erase', '擦除'], ['start', '编组起点'],
@@ -94,14 +101,17 @@ let rtsWarmup = null;
 let rtsWarmupTimer = null;
 const defaultSettings = { sector: 32, portals: 0, wide: 6, stride: 8, representative: 0, crossing: 0,
   trace: 25000, budget: 0, show: true };
-const preferences = { hpa: { ...defaultSettings }, mma: { ...defaultSettings } };
+const preferences = { hpa: { ...defaultSettings }, mma: { ...defaultSettings }, haa: { ...defaultSettings } };
 const parameterInputs = {
   'sector-size': 'sector', 'portal-policy': 'portals', 'portal-wide': 'wide', 'portal-stride': 'stride',
   'region-representative': 'representative', 'region-crossing': 'crossing',
   'search-budget': 'budget', 'trace-limit': 'trace', 'show-sectors': 'show',
 };
 
-function hierarchical() { return algorithm === 'hpa' || algorithm === 'mma'; }
+function hierarchical() { return algorithm === 'hpa' || algorithm === 'mma' || algorithm === 'haa'; }
+function multiAgent() { return ['pibt', 'lacam', 'reservation'].includes(algorithm); }
+function intervalSearch() { return algorithm === 'anya' || algorithm === 'polyanya'; }
+function usesPreprocessing() { return hierarchical() || intervalSearch() || ['jps-plus', 'cpd', 'ch', 'subgoal'].includes(algorithm); }
 function settings() { return preferences[algorithm] ?? defaultSettings; }
 
 function refreshParameters(populate = true) {
@@ -109,13 +119,13 @@ function refreshParameters(populate = true) {
   $('hierarchy-settings').hidden = !visible;
   if (!visible) return;
   const options = settings();
-  const hpa = algorithm === 'hpa';
+  const hpa = algorithm !== 'mma';
   $('portal-settings').hidden = !hpa;
   $('threshold-settings').hidden = !hpa || options.portals !== 0;
   $('stride-settings').hidden = !hpa || options.portals !== 2;
   $('representative-settings').hidden = hpa;
   $('crossing-settings').hidden = hpa;
-  $('settings-summary').textContent = (hpa ? 'HPA*' : 'MMA') + ' · ' + options.sector + ' × ' + options.sector;
+  $('settings-summary').textContent = (algorithm === 'haa' ? 'HAA*' : hpa ? 'HPA*' : 'MMA') + ' · ' + options.sector + ' × ' + options.sector;
   if (!populate) return;
   for (const [id, key] of Object.entries(parameterInputs)) {
     const input = $(id);
@@ -170,7 +180,9 @@ function refreshControls() {
   if (grid.depth > 1) {
     $('layers').replaceChildren(...Array.from({ length: grid.depth }, (_, z) => new Option('Z = ' + z, z, false, z === layer)));
   }
-  buttons($('algorithms'), algorithms.filter(([id]) => grid.depth === 1 || !['jps', 'hpa', 'mma'].includes(id)), algorithm, id => {
+  const available = mode === '2d' ? algorithms : algorithms.slice(0, mode === 'rts' ? 6 : 4);
+  $('mapf-settings').hidden = mode !== '2d' || !multiAgent();
+  buttons($('algorithms'), available.filter(([id]) => grid.depth === 1 || id !== 'jps'), algorithm, id => {
     algorithm = id;
     if (mode === '2d') gridAlgorithm = id;
     if (rts) rtsAlgorithm = id;
@@ -378,7 +390,7 @@ function update() {
   else if (rtsPlayback && run?.slowStep && frame === count) status = '正在等待原生模拟帧…';
   else if (failure) status = failure;
   else if (done && run.result) status = run.result.budgetExhausted ? '已达到扩展预算' :
-    run.result.found ? '已找到路径' : '目标不可达';
+    run.result.found ? multiAgent() ? '全部单位到达' : '已找到路径' : '目标不可达';
   else if (done && squad && run.scenario?.moves.length) {
     if (ordered.length && ordered.every(reached)) {
       status = '已到达编组位';
@@ -403,13 +415,16 @@ function update() {
     ['模拟帧', squad?.tick ?? '—'], ['单位数量', squad?.units.length ?? '—'],
     ['已选择', selected.size], ['到达编组位', ordered.filter(reached).length + ' / ' + ordered.length],
     ...occupied.map(unit => ['单位 ' + unit.id + (unit.layer === 'air' ? '（飞行）' : '（地面）'), '', unit.id]),
+  ] : multiAgent() ? [
+    ['回放帧', frame], ['搜索迭代', run?.result?.iterations ?? '—'], ['移动候选检查', run?.result?.assignments ?? '—'],
   ] : [
     ...(hierarchical() ? [['抽象扩展', stats.abstract], ['细化路径格', stats.refined]] : [['已扩展', stats.expanded]]),
     ...(algorithm === 'jps' ? [['已扫描', stats.scanned], ['跳点事件', stats.jumps]] : []),
-    ['路径步数', result?.found ? result.steps : '—'],
-    ['整数代价', result?.cost ?? '—'],
-    ...(result && hierarchical() ? [['抽象节点', result.nodes], ['有向边', result.edges],
-      ['建图', result.buildMs.toFixed(2) + ' ms']] : []),
+    [intervalSearch() || algorithm === 'theta' ? '路径线段数' : '路径步数', result?.found ? result.steps : '—'],
+    intervalSearch() ? ['路径长度（格）', result?.length?.toFixed(3) ?? '—'] : ['整数代价', result?.cost ?? '—'],
+    ...(result && hierarchical() ? [['抽象节点', result.nodes], ['有向边', result.edges]] : []),
+    ...(result && intervalSearch() ? [['通行区域', result.nodes]] : []),
+    ...(result && usesPreprocessing() ? [['预计算', result.buildMs.toFixed(2) + ' ms']] : []),
     ...(result ? [['查询', result.queryMs.toFixed(2) + ' ms']] : []),
   ];
   const statsList = $('stats');
@@ -500,7 +515,7 @@ function paintView() {
   }
   const buildings = replayView?.buildings ?? terrain.buildings;
   const squad = currentSquad();
-  const visibleSquad = visualSquad(squad);
+  const visibleSquad = multiAgent() ? run?.frames?.[frame] : visualSquad(squad);
   const goal = replayView?.goal ?? terrain.goal;
   let placement;
   if (mode === 'rts' && brush === 'place' && hover) {
@@ -518,16 +533,16 @@ function paintView() {
   }
   renderer.draw({
     ...terrain, goal, buildings, layer, hover, marks, markRevisions, selected, side: collisionSide(),
-    showFootprint: $('show-footprint').checked,
-    showMotionLines: $('show-motion-lines').checked,
+    showFootprint: multiAgent() || $('show-footprint').checked,
+    showMotionLines: multiAgent() || $('show-motion-lines').checked,
     view: mode !== '3d' ? terrain.view : null,
     sectorSize: hierarchical() && settings().show ? settings().sector : 0,
     flow: result?.field?.next,
-    path: result && frame === run.events.length ? result.path : emptyPath,
+    path: result?.path && frame === run.events?.length ? result.path : emptyPath,
     squad: visibleSquad, placement,
     networkOwners: network?.started ? { players: network.players, local: network.id } : null,
   });
-  if (mode !== '3d') minimap.draw(terrain.grid, renderer.bounds(), terrain.start, goal, squad, terrain.rts, buildings);
+  if (mode !== '3d') minimap.draw(terrain.grid, renderer.bounds(), terrain.start, goal, visibleSquad, terrain.rts, buildings);
   const coordinates = hover ? ['X ' + hover.x, 'Y ' + hover.y, ...(mode === '3d' ? ['Z ' + hover.z] : [])].join('  ') : '—';
   if ($('coordinates').textContent !== coordinates) $('coordinates').textContent = coordinates;
   if (terrain.rts) {
@@ -641,7 +656,9 @@ async function loadRun(scenario, at = 0, bytes) {
       frame = 0;
       rtsHistory = false;
     } else {
-      const result = await searchNative(terrain, algorithm, { ...settings(), side: collisionSide() });
+      const result = multiAgent()
+        ? await searchAgentsNative(terrain.grid, algorithm, readAgents())
+        : await searchNative(terrain, algorithm, { ...settings(), side: collisionSide() });
       if (requestId !== generation) return false;
       run = result;
       frame = Math.min(at, lastFrame());
@@ -658,6 +675,23 @@ async function loadRun(scenario, at = 0, bytes) {
     }
   }
 }
+
+function readAgents() {
+  const lines = $('mapf-agents').value.trim().split(/\r?\n/);
+  if (lines.length > 16 || lines.some(line => !/^\s*\d+(?:[ ,，]+\d+){4}\s*$/.test(line))) {
+    throw Error('每行填写起点 X、Y，终点 X、Y 和碰撞边长，最多 16 行');
+  }
+  return lines.map(line => {
+    const values = line.trim().split(/[ ,，]+/).map(Number);
+    const [x, y, gx, gy, side] = values;
+    if (terrain.grid.id({ x, y }) < 0 || terrain.grid.id({ x: gx, y: gy }) < 0 || side < 1 || side > 7) {
+      throw Error('单位坐标必须在地图内，碰撞边长为 1 到 7');
+    }
+    return values;
+  });
+}
+
+$('mapf-agents').onchange = invalidate;
 
 const memoryLabels = ['网格与位图', '地形与通行缓存', '动态占格', '分层索引', '搜索工作区', '流场'];
 const byteFormat = bytes => bytes < 1024 ? bytes + ' B' :
@@ -915,6 +949,8 @@ function play() {
   if (mode === 'rts' && (frame < lastFrame() || run?.active || network?.started)) {
     const rates = { 30: 2, 150: 8, 600: 18, 2400: 36 };
     rtsPlayback = { lastTime: performance.now(), rate: network ? 10 : rates[rate], cursor: frame };
+  } else if (multiAgent()) {
+    timer = setInterval(() => advance(1), 1000 / ({ 30: 2, 150: 8, 600: 18, 2400: 36 }[rate]));
   } else if (mode !== 'rts') {
     timer = setInterval(() => advance(rate / 30), 1000 / 30);
   }

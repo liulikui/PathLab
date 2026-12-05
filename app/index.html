@@ -23,6 +23,12 @@
     <div class="workspace">
       <aside class="panel controls">
         <section><h2>算法</h2><div id="algorithms" class="algorithms"></div></section>
+        <section id="mapf-settings" hidden>
+          <h2>多单位起终点</h2>
+          <label for="mapf-agents" class="hint">每行填写起点 X、Y，终点 X、Y 和碰撞边长</label>
+          <textarea id="mapf-agents" rows="4" spellcheck="false">45 24 58 24 2
+58 24 45 24 2</textarea>
+        </section>
         <section><h2>地形编辑</h2><div id="brushes" class="brushes"></div><p id="brush-hint" class="hint"></p></section>
         <section id="layer-tools" hidden><h2>活动图层</h2><select id="layers" aria-label="活动图层"></select></section>
         <section id="rts-tools" hidden>

@@ -49,8 +49,10 @@ private:
     template<class Range, class Write> void json_array(const Range& values, Write write);
     void grid_demo(int width, int height);
     void grid_2d_demo(int width, int height, bool binary, bool clearance);
+    void read_grid_bitmap(Grid& grid, bool binary);
+    void multi_agent_demo(int width, int height);
     void grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
-                     int budget, std::size_t trace_limit);
+                     int budget, std::size_t trace_limit, int side = 1);
     void rts_demo(int width, int height, bool interactive, bool large = false, bool extended = false);
 };
 
@@ -95,13 +97,20 @@ void Demo::grid_2d_demo(int width, int height, bool binary, bool clearance) {
         throw std::invalid_argument("2D dimensions must be powers of two");
     }
     Grid grid(width, height);
-    const int algorithm = read(0, 5);
+    const int algorithm = read(0, 15);
     const auto start = read_point(grid), goal = read_point(grid);
     const HierarchyOptions settings{read(4, 64), static_cast<HpaPortals>(read(0, 2)),
         read(2, 64), read(2, 64), static_cast<MmaRepresentative>(read(0, 1)), static_cast<MmaCrossing>(read(0, 1))};
     const int budget = read(0, 67108864);
     const int trace = read(0, 100000);
     const int side = clearance ? read(1, 7) : 1;
+    read_grid_bitmap(grid, binary);
+    if (algorithm == 13) grid_search(grid, algorithm, start, goal, settings, budget, trace, side);
+    else if (side > 1) grid_search(grid.with_footprint(side), algorithm, start, goal, settings, budget, trace);
+    else grid_search(grid, algorithm, start, goal, settings, budget, trace);
+}
+
+void Demo::read_grid_bitmap(Grid& grid, bool binary) {
     // Four consecutive cells are encoded in each hex digit, with cell zero in its low bit.
     auto nibble = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
@@ -124,12 +133,10 @@ void Demo::grid_2d_demo(int width, int height, bool binary, bool clearance) {
             }
         }
     }
-    if (side > 1) grid_search(grid.with_footprint(side), algorithm, start, goal, settings, budget, trace);
-    else grid_search(grid, algorithm, start, goal, settings, budget, trace);
 }
 
 void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
-                       int budget, std::size_t trace_limit) {
+                       int budget, std::size_t trace_limit, int side) {
     using Clock = std::chrono::steady_clock;
     auto elapsed = [](Clock::time_point from) {
         return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
@@ -143,16 +150,50 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
         else trace_truncated = true;
     };
     std::optional<Hierarchy> index;
+    std::optional<JpsPlus> jump_index;
+    std::optional<CompressedPathDatabase> cpd;
+    std::optional<ContractionHierarchy> contraction;
+    std::optional<SubgoalGraph> subgoals;
+    std::optional<AnnotatedHierarchy> annotated;
+    std::optional<NavigationMesh> mesh;
+    std::optional<ContinuousRoute> angular;
+    const auto build_begin = Clock::now();
     double build_ms = 0;
-    if (algorithm >= 4) {
-        const auto began = Clock::now();
+    if (algorithm == 4 || algorithm == 5) {
         index.emplace(grid, algorithm == 4 ? Abstraction::hpa : Abstraction::mma, settings);
-        build_ms = elapsed(began);
-    }
+    } else if (algorithm == 7) jump_index.emplace(grid);
+    else if (algorithm == 10) {
+        cpd.emplace(grid, 1);
+        cpd->prepare(goal);
+    } else if (algorithm == 11) contraction.emplace(grid);
+    else if (algorithm == 12) subgoals.emplace(grid);
+    else if (algorithm == 13) annotated.emplace(grid, std::vector<int>{1, 2, 3, 4, 5, 6, 7}, settings);
+    else if (algorithm == 14 || algorithm == 15) mesh.emplace(NavigationMesh::from_grid(grid, algorithm == 15));
+    if (index || jump_index || cpd || contraction || subgoals || annotated || mesh) build_ms = elapsed(build_begin);
     const auto query_begin = Clock::now();
     const auto cap = static_cast<std::uint64_t>(budget);
-    const auto result = index ? index->find(start, goal, cap, trace) :
-        search(grid, start, goal, {static_cast<Algorithm>(algorithm), cap, trace, scan_trace});
+    const SearchOptions options{static_cast<Algorithm>(algorithm >= 6 ? algorithm - 2 : algorithm), cap, trace, scan_trace};
+    SearchResult result;
+    if (index) result = index->find(start, goal, cap, trace);
+    else if (jump_index) result = jump_index->find(start, goal, options);
+    else if (cpd) result = cpd->find(start, goal, options);
+    else if (contraction) result = contraction->find(start, goal, options);
+    else if (subgoals) result = subgoals->find(start, goal, options);
+    else if (annotated) result = annotated->find(start, goal, side, options);
+    else if (mesh) {
+        if (grid.open(grid.id(start)) && grid.open(grid.id(goal))) {
+            const auto budget = cap ? cap : 100000;
+            angular = mesh->find({start.x + .5, start.y + .5}, {goal.x + .5, goal.y + .5}, budget,
+                [&](NavigationPoint point) {
+                    if (!trace) return;
+                    const auto cell = grid.id({static_cast<int>(point.x), static_cast<int>(point.y)});
+                    if (cell != no_cell) trace({EventType::expand, cell});
+                });
+            result.status = angular->status;
+            result.stats.expanded = angular->expanded;
+        }
+    }
+    else result = search(grid, start, goal, options);
     const auto query_ms = elapsed(query_begin);
     const bool field_visible = !result.next.empty() && grid.size() <= 65536;
     // Path playback only needs endpoints of straight runs, while the result retains the real step count.
@@ -176,18 +217,25 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
     if (result.cost == infinite_cost) output_ << "null";
     else output_ << result.cost;
     output_ << ",\"budgetExhausted\":" << (result.status == SearchStatus::budget_exhausted ? "true" : "false")
-            << ",\"steps\":" << (result.path.empty() ? 0 : result.path.size() - 1)
+            << ",\"steps\":" << (angular && !angular->path.empty() ? angular->path.size() - 1 :
+                result.path.empty() ? 0 : result.path.size() - 1)
             << ",\"traceTruncated\":" << (trace_truncated ? "true" : "false")
             << ",\"pathTruncated\":" << (path_truncated ? "true" : "false")
             << ",\"scanTrace\":" << (scan_trace ? "true" : "false")
             << ",\"fieldOmitted\":" << (!field_visible && !result.next.empty() ? "true" : "false")
             << ",\"buildMs\":" << build_ms << ",\"queryMs\":" << query_ms
-            << ",\"nodes\":" << (index ? index->node_count() : 0)
-            << ",\"edges\":" << (index ? index->edge_count() : 0)
+            << ",\"length\":";
+    if (angular && angular->status == SearchStatus::found) output_ << angular->length;
+    else output_ << "null";
+    output_ << ",\"nodes\":" << (index ? index->node_count() : annotated ? annotated->node_count() : mesh ? mesh->polygon_count() : 0)
+            << ",\"edges\":" << (index ? index->edge_count() : annotated ? annotated->edge_count() : 0)
             << ",\"stats\":{\"expanded\":" << result.stats.expanded << ",\"scanned\":" << result.stats.scanned
             << ",\"jumps\":" << result.stats.jumps << ",\"abstract\":" << result.stats.abstract_expanded
             << ",\"refined\":" << result.stats.refined << "},\"path\":";
-    json_array(drawn_path, [this](Point p) { json_point(p); });
+    if (angular) json_array(angular->path, [this](NavigationPoint p) {
+        output_ << "{\"x\":" << (p.x - .5) << ",\"y\":" << (p.y - .5) << ",\"z\":0}";
+    });
+    else json_array(drawn_path, [this](Point p) { json_point(p); });
     output_ << ",\"field\":";
     if (!field_visible) output_ << "null";
     else {
@@ -196,6 +244,35 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
         output_ << '}';
     }
     output_ << '}';
+    json_memory(output_);
+    output_ << '}';
+}
+
+void Demo::multi_agent_demo(int width, int height) {
+    Grid grid(width, height);
+    const auto algorithm = static_cast<MultiAgentAlgorithm>(read(0, 2));
+    const auto count = read(1, 16);
+    std::vector<MultiAgentRequest> agents;
+    for (int i = 0; i < count; ++i) agents.push_back({read_point(grid), read_point(grid), read(1, 7)});
+    read_grid_bitmap(grid, true);
+    const auto result = plan_agents(grid, agents, {algorithm});
+    output_ << "{\"frames\":[";
+    for (std::size_t frame = 0; frame < result.frames.size(); ++frame) {
+        if (frame) output_ << ',';
+        output_ << "{\"tick\":" << frame << ",\"units\":[";
+        for (std::size_t i = 0; i < agents.size(); ++i) {
+            if (i) output_ << ',';
+            output_ << "{\"id\":" << i + 1 << ",\"layer\":\"ground\",\"side\":" << agents[i].footprint_side << ",\"position\":";
+            json_point(result.frames[frame][i]);
+            output_ << ",\"goal\":";
+            json_point(agents[i].goal);
+            output_ << ",\"path\":[]}";
+        }
+        output_ << "]}";
+    }
+    output_ << "],\"result\":{\"found\":" << (result.status == SearchStatus::found ? "true" : "false")
+            << ",\"budgetExhausted\":" << (result.status == SearchStatus::budget_exhausted ? "true" : "false")
+            << ",\"iterations\":" << result.iterations << ",\"assignments\":" << result.assignments << '}';
     json_memory(output_);
     output_ << '}';
 }
@@ -408,10 +485,11 @@ void Demo::json_performance(const Squad& squad) {
 }
 
 void Demo::run() {
-    const auto mode = read(0, 7);
+    const auto mode = read(0, 8);
     const int limit = mode == 1 || mode == 4 || mode == 0 ? 64 : 4096;
     const auto width = read(1, limit), height = read(1, limit);
-    if (mode == 0) grid_demo(width, height);
+    if (mode == 8) multi_agent_demo(width, height);
+    else if (mode == 0) grid_demo(width, height);
     else if (mode == 1 || mode == 4 || mode >= 6) rts_demo(width, height, mode != 1, mode >= 6, mode == 7);
     else grid_2d_demo(width, height, mode >= 3, mode == 5);
 }

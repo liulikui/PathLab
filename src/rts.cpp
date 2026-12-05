@@ -286,19 +286,7 @@ private:
 };
 
 bool swept_overlap(const Unit& a, Point a_next, const Unit& b, Point b_start) {
-    // One-cell steps give relative speeds of at most two cells per axis. With
-    // integer footprint edges, contact times can only be 0, 1/2 or 1.
-    const int a_low = (unit_side(a) - 1) / 2, b_low = (unit_side(b) - 1) / 2;
-    const auto overlap = [&](int a_from, int a_to, int b_from, int b_to, int quarter) {
-        const int offset = (4 - quarter) * (a_from - b_from) + quarter * (a_to - b_to)
-                           - 4 * (a_low - b_low);
-        return offset < 4 * unit_side(b) && offset > -4 * unit_side(a);
-    };
-    for (const int quarter : {1, 3}) {
-        if (overlap(a.position.x, a_next.x, b_start.x, b.position.x, quarter) &&
-            overlap(a.position.y, a_next.y, b_start.y, b.position.y, quarter)) return true;
-    }
-    return false;
+    return detail::swept_grid_overlap(a.position, a_next, unit_side(a), b_start, b.position, unit_side(b));
 }
 
 template<class Operation>

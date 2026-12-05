@@ -671,4 +671,145 @@ SearchResult Hierarchy::refine(Point from, Point to) const {
     return result;
 }
 
+struct AnnotatedHierarchy::Implementation {
+    struct Link {
+        NodeId to;
+        std::array<Cost, 7> cost;
+    };
+    int span, columns;
+    std::array<std::optional<Grid>, 7> profiles;
+    std::vector<Sector> sectors;
+    IndexBuffer<Cell> cells;
+    IndexBuffer<std::size_t> offsets;
+    IndexBuffer<Link> edges;
+
+    Implementation(const Grid& source, const std::vector<int>& footprints, const HierarchyOptions& options)
+        : span(options.sector_size), columns(span > 0 ? (source.width() - 1) / span + 1 : 0) {
+        if (source.depth() != 1 || footprints.empty() || span < 4 || span > 64 || span % 2)
+            throw std::invalid_argument("Invalid annotated hierarchy configuration");
+        for (int y = 0; y < source.height(); y += span) for (int x = 0; x < source.width(); x += span) {
+            sectors.push_back({x, y, std::min(span, source.width() - x), std::min(span, source.height() - y), false});
+        }
+        std::map<Cell, NodeId> ids;
+        std::vector<std::map<NodeId, std::array<Cost, 7>>> connections;
+        const auto node = [&](Cell cell) {
+            const auto [it, added] = ids.try_emplace(cell, static_cast<NodeId>(cells.size()));
+            if (added) {
+                cells.push_back(cell);
+                connections.emplace_back();
+                sectors[sector(source.point(cell))].nodes.push_back(it->second);
+            }
+            return it->second;
+        };
+        for (const auto side : footprints) {
+            if (side < 1 || side > 7) throw std::invalid_argument("Invalid annotated footprint");
+            auto& profile = profiles[side - 1];
+            if (profile) continue;
+            profile.emplace(source.with_footprint(side));
+            const Hierarchy temporary(*profile, Abstraction::hpa, options);
+            const auto& graph = *temporary.impl_;
+            std::vector<NodeId> remap;
+            remap.reserve(graph.nodes.size());
+            for (const auto cell : graph.nodes) remap.push_back(node(cell));
+            for (NodeId from = 0; from < static_cast<NodeId>(remap.size()); ++from) {
+                for (auto i = graph.arc_offsets[from]; i < graph.arc_offsets[from + 1]; ++i) {
+                    const auto& arc = graph.arcs[i];
+                    auto& links = connections[remap[from]];
+                    const auto [it, inserted] = links.try_emplace(remap[arc.to]);
+                    if (inserted) it->second.fill(infinite_cost);
+                    it->second[side - 1] = std::min(it->second[side - 1], arc.weight);
+                }
+            }
+        }
+        for (const auto& row : connections) {
+            offsets.push_back(edges.size());
+            for (const auto& [to, weights] : row) edges.push_back({to, weights});
+        }
+        offsets.push_back(edges.size());
+    }
+
+    int sector(Point p) const { return p.x / span + p.y / span * columns; }
+
+    SearchResult find(Point start, Point goal, int footprint, const SearchOptions& options) const {
+        if (footprint < 1 || footprint > 7 || !profiles[footprint - 1])
+            throw std::invalid_argument("Footprint was not registered in this annotated hierarchy");
+        const auto& grid = *profiles[footprint - 1];
+        const auto from = grid.id(start), to = grid.id(goal);
+        SearchResult result;
+        if (!grid.open(from) || !grid.open(to)) return result;
+        const auto root = static_cast<NodeId>(cells.size()), end = root + 1;
+        const auto cell = [&](NodeId at) { return at == root ? from : at == end ? to : cells[at]; };
+        const auto a = sector(start), b = sector(goal);
+        const auto initial = local_tree(grid, sectors[a], from);
+        const auto final = local_tree(grid, sectors[b], to);
+        WorkBuffer<Cost> cost(cells.size() + 2, infinite_cost);
+        WorkBuffer<NodeId> parent(cost.size(), no_node);
+        using Entry = std::tuple<std::uint64_t, Cost, NodeId>;
+        std::priority_queue<Entry, WorkBuffer<Entry>, std::greater<Entry>> queue;
+        cost[root] = 0;
+        queue.emplace(grid.estimate(from, to), 0, root);
+        if (options.on_event) options.on_event({EventType::abstract_discover, from, no_cell, 0});
+        while (!queue.empty()) {
+            const auto [estimate, distance, at] = queue.top();
+            queue.pop();
+            if (cost[at] != distance) continue;
+            if (options.max_expanded && result.stats.abstract_expanded >= options.max_expanded) {
+                result.status = SearchStatus::budget_exhausted;
+                return result;
+            }
+            ++result.stats.abstract_expanded;
+            if (options.on_event) options.on_event({EventType::abstract_expand, cell(at), no_cell, distance});
+            if (at == end) break;
+            const auto visit = [&](NodeId next, Cost weight) {
+                if (weight >= infinite_cost - distance || distance + weight >= cost[next]) return;
+                cost[next] = distance + weight;
+                parent[next] = at;
+                queue.emplace(std::uint64_t(cost[next]) + grid.estimate(cell(next), to), cost[next], next);
+                if (options.on_event) options.on_event({EventType::abstract_discover, cell(next), cell(at), cost[next]});
+            };
+            if (at == root) {
+                for (const auto node : sectors[a].nodes)
+                    visit(node, initial.distances[sectors[a].local(grid.point(cell(node)))]);
+                if (a == b) visit(end, initial.distances[sectors[a].local(goal)]);
+            } else {
+                for (auto i = offsets[at]; i < offsets[at + 1]; ++i) visit(edges[i].to, edges[i].cost[footprint - 1]);
+                const auto p = grid.point(cell(at));
+                if (sector(p) == b) visit(end, final.distances[sectors[b].local(p)]);
+            }
+        }
+        if (cost[end] == infinite_cost) return result;
+        std::vector<Cell> route;
+        for (auto at = end; at != root; at = parent[at]) route.push_back(cell(at));
+        result.path.push_back(start);
+        result.cost = 0;
+        auto current = from;
+        for (auto next = route.rbegin(); next != route.rend(); ++next) {
+            const auto block = sector(grid.point(current));
+            if (block == sector(grid.point(*next))) {
+                if (!append_local(grid, sectors[block], current, *next, result))
+                    throw std::logic_error("Invalid annotated hierarchy edge");
+            } else {
+                result.cost += 10;
+                result.path.push_back(grid.point(*next));
+            }
+            current = *next;
+        }
+        result.status = SearchStatus::found;
+        result.stats.refined = result.path.size();
+        if (options.on_event) for (const auto p : result.path) options.on_event({EventType::refine, grid.id(p)});
+        return result;
+    }
+};
+
+AnnotatedHierarchy::AnnotatedHierarchy(const Grid& grid, const std::vector<int>& footprints, const HierarchyOptions& options)
+    : impl_(std::make_unique<Implementation>(grid, footprints, options)) {}
+AnnotatedHierarchy::~AnnotatedHierarchy() = default;
+AnnotatedHierarchy::AnnotatedHierarchy(AnnotatedHierarchy&&) noexcept = default;
+AnnotatedHierarchy& AnnotatedHierarchy::operator=(AnnotatedHierarchy&&) noexcept = default;
+std::size_t AnnotatedHierarchy::node_count() const noexcept { return impl_->cells.size(); }
+std::size_t AnnotatedHierarchy::edge_count() const noexcept { return impl_->edges.size(); }
+SearchResult AnnotatedHierarchy::find(Point start, Point goal, int footprint, const SearchOptions& options) const {
+    return impl_->find(start, goal, footprint, options);
+}
+
 } // namespace pathlab

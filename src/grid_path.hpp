@@ -11,6 +11,20 @@ inline bool same_position(Point a, Point b) noexcept {
     return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
+inline bool swept_grid_overlap(Point a, Point a_next, int a_side, Point b, Point b_next, int b_side) {
+    // For one-cell steps, integer footprint edges can first touch only at 0, 1/2 or 1.
+    const int offset = 4 * ((a_side - 1) / 2 - (b_side - 1) / 2);
+    const auto overlap = [&](int from, int to, int other_from, int other_to, int quarter) {
+        const int gap = (4 - quarter) * (from - other_from) + quarter * (to - other_to) - offset;
+        return gap < 4 * b_side && gap > -4 * a_side;
+    };
+    for (int quarter : {1, 3}) {
+        if (overlap(a.x, a_next.x, b.x, b_next.x, quarter) &&
+            overlap(a.y, a_next.y, b.y, b_next.y, quarter)) return true;
+    }
+    return false;
+}
+
 // Cell centers are integer coordinates. Compare boundary crossing times
 // without division, then verify the balanced one-cell steps used by movement.
 template<class CanStep>

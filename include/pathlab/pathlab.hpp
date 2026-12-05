@@ -74,7 +74,7 @@ private:
     detail::Buffer<std::uint64_t, MemoryKind::grid> rows_, columns_;
 };
 
-enum class Algorithm { astar, dijkstra, jps, flow };
+enum class Algorithm { astar, dijkstra, jps, flow, theta, jps_plus, lpa, dstar_lite, cpd, contraction, subgoal };
 enum class SearchStatus { unreachable, found, budget_exhausted };
 enum class EventType { discover, expand, scan, jump, abstract_discover, abstract_expand, refine };
 
@@ -108,6 +108,124 @@ struct SearchResult {
 };
 
 SearchResult search(const Graph& graph, Point start, Point goal, const SearchOptions& options = {});
+
+// Owns a static 2D snapshot. Reuse for multiple queries on the same footprint grid.
+class JpsPlus {
+public:
+    explicit JpsPlus(const Grid& grid);
+    SearchResult find(Point start, Point goal, const SearchOptions& options = {}) const;
+
+private:
+    friend class detail::JumpSearch;
+    Grid grid_;
+    std::array<detail::Buffer<std::int16_t, MemoryKind::hierarchy>, 9> rays_;
+};
+
+// Retains search state across cell edits. LPA* has a fixed source. D* Lite
+// has a fixed destination and moves its current source with move_start().
+class IncrementalGridSearch {
+public:
+    IncrementalGridSearch(const Grid& grid, Point start, Point goal, Algorithm algorithm);
+    ~IncrementalGridSearch();
+    IncrementalGridSearch(IncrementalGridSearch&&) noexcept;
+    IncrementalGridSearch& operator=(IncrementalGridSearch&&) noexcept;
+    void set_blocked(Point point, bool blocked);
+    void move_start(Point point);
+    SearchResult find(const SearchOptions& options = {});
+private:
+    struct Implementation;
+    std::unique_ptr<Implementation> impl_;
+};
+
+// Compressed first-move rows for a static grid. Rows are built on demand
+// with a bounded cache. prepare(goal) moves that work outside find().
+class CompressedPathDatabase {
+public:
+    explicit CompressedPathDatabase(const Grid& grid, std::size_t cached_goals = 4);
+    ~CompressedPathDatabase();
+    CompressedPathDatabase(CompressedPathDatabase&&) noexcept;
+    CompressedPathDatabase& operator=(CompressedPathDatabase&&) noexcept;
+    void prepare(Point goal);
+    SearchResult find(Point start, Point goal, const SearchOptions& options = {});
+private:
+    struct Implementation;
+    std::unique_ptr<Implementation> impl_;
+};
+
+// Exact bidirectional upward queries on a preprocessed, uniform 2D grid.
+class ContractionHierarchy {
+public:
+    explicit ContractionHierarchy(const Grid& grid, std::size_t max_shortcuts = 1000000);
+    ~ContractionHierarchy();
+    ContractionHierarchy(ContractionHierarchy&&) noexcept;
+    ContractionHierarchy& operator=(ContractionHierarchy&&) noexcept;
+    std::size_t shortcut_count() const noexcept;
+    SearchResult find(Point start, Point goal, const SearchOptions& options = {}) const;
+private:
+    struct Implementation;
+    std::unique_ptr<Implementation> impl_;
+};
+
+// Exact corner subgoal graph. Its preprocessing visit budget bounds dense maps.
+class SubgoalGraph {
+public:
+    explicit SubgoalGraph(const Grid& grid, std::uint64_t build_budget = 30000000);
+    ~SubgoalGraph();
+    SubgoalGraph(SubgoalGraph&&) noexcept;
+    SubgoalGraph& operator=(SubgoalGraph&&) noexcept;
+    SearchResult find(Point start, Point goal, const SearchOptions& options = {}) const;
+private:
+    struct Implementation;
+    std::unique_ptr<Implementation> impl_;
+};
+
+enum class MultiAgentAlgorithm { pibt, lacam, reservation };
+struct MultiAgentRequest {
+    Point start, goal;
+    int footprint_side = 1;
+};
+struct MultiAgentOptions {
+    MultiAgentAlgorithm algorithm = MultiAgentAlgorithm::pibt;
+    std::uint64_t max_iterations = 4096, max_assignments = 262144;
+};
+struct MultiAgentResult {
+    SearchStatus status = SearchStatus::unreachable;
+    std::vector<std::vector<Point>> frames; // One position per agent per tick, including the initial frame.
+    std::uint64_t iterations = 0, assignments = 0;
+};
+
+// Bounded MAPF on a static 2D grid, with simultaneous one-cell movement.
+MultiAgentResult plan_agents(const Grid& grid, const std::vector<MultiAgentRequest>& requests,
+                             const MultiAgentOptions& options = {});
+
+struct NavigationPoint { double x, y; };
+struct ContinuousRoute {
+    SearchStatus status = SearchStatus::unreachable;
+    double length = 0;
+    std::vector<NavigationPoint> path;
+    std::uint64_t expanded = 0;
+};
+
+// Interval search through a conforming mesh of convex polygons in the plane.
+// Polygon boundaries and portals may be touched. Apply static clearance
+// before constructing the mesh if the path is for a non-point agent.
+class NavigationMesh {
+public:
+    NavigationMesh(const std::vector<NavigationPoint>& vertices,
+                   const std::vector<std::vector<std::size_t>>& polygons);
+    // With merge_rows=false, traversable runs form horizontal strips.
+    static NavigationMesh from_grid(const Grid& clearance, bool merge_rows = true);
+    ~NavigationMesh();
+    NavigationMesh(NavigationMesh&&) noexcept;
+    NavigationMesh& operator=(NavigationMesh&&) noexcept;
+    std::size_t polygon_count() const noexcept;
+    ContinuousRoute find(NavigationPoint start, NavigationPoint goal, std::uint64_t budget = 0,
+                         const std::function<void(NavigationPoint)>& on_expand = {}) const;
+private:
+    struct Implementation;
+    explicit NavigationMesh(std::unique_ptr<Implementation> impl);
+    std::unique_ptr<Implementation> impl_;
+};
 
 enum class Abstraction { hpa, mma };
 enum class HpaPortals { adaptive, midpoint, interval };
@@ -149,9 +267,26 @@ public:
 
 private:
     friend class Squad;
+    friend class AnnotatedHierarchy;
     void prepare_mma_landmarks();
     bool connected(Point from, Point to) const;
     std::optional<Point> project_reachable(Point from, Point target) const;
+    struct Implementation;
+    std::unique_ptr<Implementation> impl_;
+};
+
+// HAA*-style shared HPA portal topology annotated with per-footprint edge costs.
+class AnnotatedHierarchy {
+public:
+    AnnotatedHierarchy(const Grid& grid, const std::vector<int>& footprints,
+                       const HierarchyOptions& options = {});
+    ~AnnotatedHierarchy();
+    AnnotatedHierarchy(AnnotatedHierarchy&&) noexcept;
+    AnnotatedHierarchy& operator=(AnnotatedHierarchy&&) noexcept;
+    std::size_t node_count() const noexcept;
+    std::size_t edge_count() const noexcept;
+    SearchResult find(Point start, Point goal, int footprint, const SearchOptions& options = {}) const;
+private:
     struct Implementation;
     std::unique_ptr<Implementation> impl_;
 };
