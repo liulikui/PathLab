@@ -88,8 +88,8 @@ export function makeRenderer(canvas) {
       const margin = Math.min(range / 2, Math.max(0, (pixels / 2 - 8) / cell));
       return Math.min(range - margin, Math.max(margin, value ?? range / 2));
     };
-    const x = view ? centerAxis(view.x ?? (local ? start.x + .5 : null), grid.width, width) : grid.width / 2;
-    const y = view ? centerAxis(view.y ?? (local ? start.y + .5 : null), grid.height, height) : grid.height / 2;
+    const x = view ? centerAxis(view.x ?? (local && start ? start.x + .5 : null), grid.width, width) : grid.width / 2;
+    const y = view ? centerAxis(view.y ?? (local && start ? start.y + .5 : null), grid.height, height) : grid.height / 2;
     camera = view ? { view, minScale, x, y, width, height } : null;
     if (view && view.x != null) Object.assign(view, { x, y });
     const originX = width / 2 - x * cell + left * cell / 2;
@@ -117,6 +117,7 @@ export function makeRenderer(canvas) {
     }
     const center = p => project({ ...p, x: p.x + .5, y: p.y + .5 });
     function dot(p, color, radius, minRadius = 2) {
+      if (!p) return;
       ctx.beginPath();
       ctx.arc(...center(p), Math.max(radius, minRadius), 0, Math.PI * 2);
       ctx.fillStyle = color;

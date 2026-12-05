@@ -51,6 +51,7 @@ private:
     void grid_2d_demo(int width, int height, bool binary, bool clearance);
     void read_grid_bitmap(Grid& grid, bool binary);
     void multi_agent_demo(int width, int height);
+    void avoidance_demo(int width, int height);
     void grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
                      int budget, std::size_t trace_limit, int side = 1);
     void rts_demo(int width, int height, bool interactive, bool large = false, bool extended = false);
@@ -277,6 +278,61 @@ void Demo::multi_agent_demo(int width, int height) {
     output_ << '}';
 }
 
+void Demo::avoidance_demo(int width, int height) {
+    const RtsMap map(width, height);
+    const auto& grid = map.grid();
+    RtsOptions options;
+    options.movement = static_cast<RtsMovement>(read(0, static_cast<int>(RtsMovement::reservation)));
+    options.shared_unit_occupancy = true;
+    const auto count = read(1, 16);
+    std::vector<Unit> units;
+    std::vector<Point> goals;
+    for (int i = 0; i < count; ++i) {
+        const auto start = read_point(grid);
+        goals.push_back(read_point(grid));
+        units.push_back({i + 1, start, Layer::ground, 0, read(1, 7)});
+    }
+    const auto began = std::chrono::steady_clock::now();
+    Squad squad(map, units, options);
+    for (std::size_t i = 0; i < units.size(); ++i) {
+        if (grid.id(units[i].position) != grid.id(goals[i])) squad.command(goals[i], {units[i].id});
+    }
+    const auto arrived = [&](const UnitState& state) {
+        return state.goal && grid.id(state.unit.position) == grid.id(*state.goal);
+    };
+    const auto finished = [&] {
+        return std::all_of(squad.units().begin(), squad.units().end(), [&](const UnitState& state) {
+            return !state.target || arrived(state);
+        });
+    };
+    constexpr unsigned frame_limit = 320;
+    unsigned idle = 0, pushes = 0;
+    output_ << "{\"frames\":[";
+    json_frame(squad);
+    while (squad.tick() < frame_limit && !finished() && idle < 16) {
+        std::array<Cell, 16> before{};
+        for (const auto& state : squad.units()) before[state.unit.id - 1] = grid.id(state.unit.position);
+        squad.step();
+        const auto moved = std::any_of(squad.units().begin(), squad.units().end(), [&](const UnitState& state) {
+            return before[state.unit.id - 1] != grid.id(state.unit.position);
+        });
+        idle = moved || squad.has_pending_work() ? 0 : idle + 1;
+        pushes += static_cast<unsigned>(std::count_if(squad.units().begin(), squad.units().end(),
+            [](const UnitState& state) { return state.pushed_by.has_value(); }));
+        output_ << ',';
+        json_frame(squad);
+    }
+    const auto ordered = std::count_if(squad.units().begin(), squad.units().end(), [](const UnitState& state) {
+        return state.target.has_value();
+    });
+    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    output_ << "],\"result\":{\"found\":" << (finished() ? "true" : "false")
+            << ",\"stalled\":" << (idle >= 16 ? "true" : "false")
+            << ",\"ordered\":" << ordered << ",\"pushes\":" << pushes << ",\"queryMs\":" << elapsed << '}';
+    json_memory(output_);
+    output_ << '}';
+}
+
 
 void Demo::edit_building(RtsMap& map, const Edit& edit) {
     if (!edit.active) {
@@ -485,10 +541,11 @@ void Demo::json_performance(const Squad& squad) {
 }
 
 void Demo::run() {
-    const auto mode = read(0, 8);
-    const int limit = mode == 1 || mode == 4 || mode == 0 ? 64 : 4096;
+    const auto mode = read(0, 9);
+    const int limit = mode == 9 ? 128 : mode == 1 || mode == 4 || mode == 0 ? 64 : 4096;
     const auto width = read(1, limit), height = read(1, limit);
-    if (mode == 8) multi_agent_demo(width, height);
+    if (mode == 9) avoidance_demo(width, height);
+    else if (mode == 8) multi_agent_demo(width, height);
     else if (mode == 0) grid_demo(width, height);
     else if (mode == 1 || mode == 4 || mode >= 6) rts_demo(width, height, mode != 1, mode >= 6, mode == 7);
     else grid_2d_demo(width, height, mode >= 3, mode == 5);

@@ -22,20 +22,35 @@
     <header class="intro"><div><h1>寻路实验室</h1><p id="description">编辑地图，观察搜索如何在网格中展开。</p></div><span id="dimensions" class="mono"></span></header>
     <div class="workspace">
       <aside class="panel controls">
-        <section><h2>寻路算法</h2><div id="algorithms" class="algorithms"></div></section>
-        <section id="mapf-settings" hidden>
-          <h2>多单位起终点</h2>
-          <label for="mapf-agents" class="hint">每行填写起点 X、Y，终点 X、Y 和碰撞边长</label>
-          <textarea id="mapf-agents" rows="4" spellcheck="false">45 24 58 24 2
-58 24 45 24 2</textarea>
+        <section id="algorithms">
+          <h2>寻路算法</h2><div id="route-algorithms" class="algorithms"></div>
+          <div id="navigation-structures" hidden>
+            <h2>寻路空间组织</h2><div id="space-algorithms" class="algorithms"></div>
+          </div>
         </section>
-        <section><h2>地形编辑</h2><div id="brushes" class="brushes"></div><p id="brush-hint" class="hint"></p></section>
+        <section id="mapf-settings" hidden>
+          <h2>单位避让规则</h2>
+          <select id="demo-movement-rule" aria-label="单位避让规则"></select>
+          <div class="demo-actions">
+            <button id="run-avoidance-demo" type="button">演示避让</button>
+            <button id="close-avoidance-demo" type="button" hidden>返回地形</button>
+          </div>
+          <details class="hint">
+            <summary>多单位起终点</summary>
+            <label for="mapf-agents">在独立的 128 × 128 空地图上演示。每行填写起点 X、Y，终点 X、Y 和碰撞边长。起终点相同的单位原地待命。</label>
+            <textarea id="mapf-agents" rows="4" spellcheck="false">44 64 84 64 3
+53 64 80 68 1
+62 64 72 68 1
+76 64 39 64 3</textarea>
+          </details>
+        </section>
+        <section id="terrain-tools"><h2>地形编辑</h2><div id="brushes" class="brushes"></div><p id="brush-hint" class="hint"></p></section>
         <section id="layer-tools" hidden><h2>活动图层</h2><select id="layers" aria-label="活动图层"></select></section>
         <section id="rts-tools" hidden>
           <h2>单位编组</h2>
           <select id="unit-type" aria-label="单位编组"><option value="mixed">地面 + 飞行</option><option value="ground">地面编组</option><option value="heavy">重型地面</option><option value="air">飞行编组</option><option value="manual">手动布置</option></select>
-          <label id="movement-rule-label" class="seed-field">单位移动规则
-            <select id="movement-rule"><option value="0">常规避让</option><option value="1">SC2 风格推挤</option><option value="2">PIBT 协作</option><option value="3">LaCAM 协作</option><option value="4">时空预约</option></select>
+          <label id="movement-rule-label" class="seed-field">单位避让规则
+            <select id="movement-rule"></select>
           </label>
           <label id="avoidance-rule-label" class="seed-field">分层路径修复
             <select id="avoidance-rule"><option value="0">自动组合</option><option value="1">等待腾位</option><option value="2">窄口预约</option><option value="3">局部 A*（3×3 分区）</option><option value="4">抽象层重规划</option><option value="5">短时协作避让</option></select>
@@ -45,8 +60,6 @@
             <button id="place-unit" type="button" aria-pressed="false">添加单位</button>
             <button id="remove-unit" type="button" aria-pressed="false">移除单位</button>
           </div>
-          <button id="push-scenario" type="button">推挤示例</button>
-          <p id="push-scenario-hint" class="hint" hidden>已选中 3 × 3 单位，右键红色目标让它经过两只小单位。</p>
           <div id="placement-settings" hidden>
             <label class="seed-field">摆放类型<select id="placement-layer"><option value="ground">地面单位</option><option value="air">飞行单位</option></select></label>
             <label class="seed-field">摆放尺寸<select id="placement-side"></select></label>
@@ -58,7 +71,7 @@
           <label id="show-footprint-label" class="hint" hidden><input id="show-footprint" type="checkbox">显示单位占格</label>
           <label id="show-motion-lines-label" class="hint" hidden><input id="show-motion-lines" type="checkbox" checked>显示移动方向线</label>
         </section>
-        <section class="maps">
+        <section id="map-tools" class="maps">
           <h2>地图</h2>
           <form id="map-size" class="map-size">
             <div class="size-fields">

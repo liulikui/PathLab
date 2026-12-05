@@ -28,10 +28,9 @@ export function searchNative({ grid, start, goal }, algorithm, settings) {
     ...xyz(start), ...xyz(goal), blocked.length, ...blocked]);
 }
 
-export function searchAgentsNative(grid, algorithm, agents) {
-  const header = [8, grid.width, grid.height, ['pibt', 'lacam', 'reservation'].indexOf(algorithm), agents.length,
-    ...agents.flatMap(([x, y, gx, gy, side]) => [x, y, 0, gx, gy, 0, side])].join(' ');
-  return request(new Blob([header, ' ', grid.blocked], { type: 'application/octet-stream' }));
+export function simulateAvoidanceNative(grid, movement, agents) {
+  return request([9, grid.width, grid.height, movement, agents.length,
+    ...agents.flatMap(([x, y, gx, gy, side]) => [x, y, 0, gx, gy, 0, side])]);
 }
 
 export function encodeRtsScenario({ grid, goal, rts, buildings, units, algorithm, movement, avoidance = 0, settings }) {

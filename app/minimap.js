@@ -60,6 +60,7 @@ export function makeMinimap(canvas) {
       const vy = y + (view.y + view.height / 2) * scale - vh / 2;
       ctx.strokeRect(vx, vy, vw, vh);
       for (const [point, color] of [[start, '#61efbf'], [goal, '#ff837e']]) {
+        if (!point) continue;
         ctx.fillStyle = color;
         ctx.beginPath();
         ctx.arc(x + (point.x + .5) * scale, y + (point.y + .5) * scale, 2.4, 0, Math.PI * 2);
