@@ -29,6 +29,7 @@ const operationNames = {
   'Hierarchy::straight stage': '检查当前阶段点能否直达',
   'RtsMap::occupancy_view': '读取预建地形与实时占格',
   'search / local stage repair': '在 3×3 分区内接回原路径阶段点',
+  'search / local grid repair': '在局部窗口内接回原网格路径',
   'search / local formation recovery': '在局部区域调整集结位',
   'movement / passage reservation': '检查窄口通行预约',
   'movement / cooperative window': '检查未来四步的占格冲突',

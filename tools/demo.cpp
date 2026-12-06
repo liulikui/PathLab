@@ -3,6 +3,7 @@
 #include "../src/navigation_query.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -21,6 +22,30 @@ void json_memory(std::ostream& output) {
         output << '[' << row.bytes << ',' << row.peak_bytes << ',' << row.blocks << ',' << row.allocations << ']';
     }
     output << ']';
+}
+
+template<class Integer>
+void append_integer(std::string& json, Integer value) {
+    char buffer[24];
+    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value).ptr;
+    json.append(buffer, end);
+}
+
+void append_milliseconds(std::string& json, std::uint64_t ns) {
+    char buffer[32];
+    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), ns / 1000000.0,
+                                   std::chars_format::general, 6).ptr;
+    json.append(buffer, end);
+}
+
+void append_point(std::string& json, Point point) {
+    json += "{\"x\":";
+    append_integer(json, point.x);
+    json += ",\"y\":";
+    append_integer(json, point.y);
+    json += ",\"z\":";
+    append_integer(json, point.z);
+    json += '}';
 }
 
 class Demo {
@@ -46,6 +71,7 @@ public:
 private:
     std::istream& input_;
     std::ostream& output_;
+    std::string json_buffer_;
     void json_point(Point point);
     template<class Range, class Write> void json_array(const Range& values, Write write);
     void grid_demo(int width, int height);
@@ -399,35 +425,53 @@ void Demo::edit_building(RtsMap& map, const Edit& edit) {
 }
 
 void Demo::json_frame(const Squad& squad, const std::vector<std::int32_t>& relocated) {
-    output_ << "{\"tick\":" << squad.tick() << ",\"units\":";
-    json_array(squad.units(), [this](const UnitState& state) {
+    auto& json = json_buffer_;
+    json = "{\"tick\":";
+    append_integer(json, squad.tick());
+    json += ",\"units\":[";
+    const char* separator = "";
+    for (const auto& state : squad.units()) {
         const auto& unit = state.unit;
-        output_ << "{\"id\":" << unit.id << ",\"layer\":\"" << (unit.layer == Layer::air ? "air" : "ground")
-                  << "\",\"radius\":" << unit.radius << ",\"side\":"
-                  << (unit.footprint_side ? unit.footprint_side : unit.radius * 2 + 1) << ",\"position\":";
-        json_point(unit.position);
-        if (state.pushed_by) output_ << ",\"pushedBy\":" << *state.pushed_by;
-        output_ << ",\"goal\":";
-        if (state.goal) json_point(*state.goal);
-        else output_ << "null";
-        output_ << ",\"target\":";
-        if (state.target) json_point(*state.target);
-        else output_ << "null";
-        if (state.target_redirected) output_ << ",\"targetRedirected\":true";
-        output_ << ",\"path\":";
-        output_ << '[';
-        for (std::size_t i = 0; i < std::min<std::size_t>(8, state.path.size()); ++i) {
-            if (i) output_ << ',';
-            json_point(state.path[i]);
+        json += separator;
+        separator = ",";
+        json += "{\"id\":";
+        append_integer(json, unit.id);
+        json += unit.layer == Layer::air ? ",\"layer\":\"air\"" : ",\"layer\":\"ground\"";
+        json += ",\"radius\":";
+        append_integer(json, unit.radius);
+        json += ",\"side\":";
+        append_integer(json, unit.footprint_side ? unit.footprint_side : unit.radius * 2 + 1);
+        json += ",\"position\":";
+        append_point(json, unit.position);
+        if (state.pushed_by) {
+            json += ",\"pushedBy\":";
+            append_integer(json, *state.pushed_by);
         }
-        output_ << ']';
-        output_ << '}';
-    });
-    if (!relocated.empty()) {
-        output_ << ",\"relocated\":";
-        json_array(relocated, [this](auto id) { output_ << id; });
+        json += ",\"goal\":";
+        if (state.goal) append_point(json, *state.goal);
+        else json += "null";
+        json += ",\"target\":";
+        if (state.target) append_point(json, *state.target);
+        else json += "null";
+        if (state.target_redirected) json += ",\"targetRedirected\":true";
+        json += ",\"path\":[";
+        for (std::size_t i = 0; i < std::min<std::size_t>(8, state.path.size()); ++i) {
+            if (i) json += ',';
+            append_point(json, state.path[i]);
+        }
+        json += "]}";
     }
-    output_ << '}';
+    json += ']';
+    if (!relocated.empty()) {
+        json += ",\"relocated\":[";
+        for (std::size_t i = 0; i < relocated.size(); ++i) {
+            if (i) json += ',';
+            append_integer(json, relocated[i]);
+        }
+        json += ']';
+    }
+    json += '}';
+    output_ << json;
 }
 
 Demo::RtsSetup Demo::read_rts_setup(int width, int height, bool interactive, bool large, bool extended, bool live) {
@@ -579,24 +623,61 @@ void Demo::rts_demo(int width, int height, bool interactive, bool large, bool ex
 }
 
 void Demo::json_performance(const Squad& squad) {
-    json_array(squad.units(), [this](const UnitState& state) {
-        output_ << "{\"id\":" << state.unit.id << ",\"calls\":";
-        json_array(state.performance, [this](const auto& entry) {
-            output_ << "{\"api\":\"" << entry.first << "\",\"count\":" << entry.second.calls
-                    << ",\"ms\":" << entry.second.elapsed_ns / 1000000.0 << '}';
-        });
-        output_ << ",\"apis\":";
-        json_array(state.profile_apis, [this](const auto& api) { output_ << '"' << api << '"'; });
-        output_ << ",\"samples\":";
-        json_array(state.profile_timeline, [this](const auto& sample) {
-            output_ << '[' << sample.tick << ',' << sample.total.elapsed_ns / 1000000.0 << ',' << sample.total.calls;
+    auto& json = json_buffer_;
+    json = '[';
+    const char* unit_separator = "";
+    for (const auto& state : squad.units()) {
+        json += unit_separator;
+        unit_separator = ",";
+        json += "{\"id\":";
+        append_integer(json, state.unit.id);
+        json += ",\"calls\":[";
+        const char* separator = "";
+        for (const auto& [name, total] : state.performance) {
+            json += separator;
+            separator = ",";
+            json += "{\"api\":\"";
+            json += name;
+            json += "\",\"count\":";
+            append_integer(json, total.calls);
+            json += ",\"ms\":";
+            append_milliseconds(json, total.elapsed_ns);
+            json += '}';
+        }
+        json += "],\"apis\":[";
+        separator = "";
+        for (const auto& api : state.profile_apis) {
+            json += separator;
+            separator = ",";
+            json += '"';
+            json += api;
+            json += '"';
+        }
+        json += "],\"samples\":[";
+        separator = "";
+        for (const auto& sample : state.profile_timeline) {
+            json += separator;
+            separator = ",";
+            json += '[';
+            append_integer(json, sample.tick);
+            json += ',';
+            append_milliseconds(json, sample.total.elapsed_ns);
+            json += ',';
+            append_integer(json, sample.total.calls);
             for (const auto& call : sample.calls) {
-                output_ << ',' << call.api << ',' << call.total.calls << ',' << call.total.elapsed_ns;
+                json += ',';
+                append_integer(json, call.api);
+                json += ',';
+                append_integer(json, call.total.calls);
+                json += ',';
+                append_integer(json, call.total.elapsed_ns);
             }
-            output_ << ']';
-        });
-        output_ << '}';
-    });
+            json += ']';
+        }
+        json += "]}";
+    }
+    json += ']';
+    output_ << json;
 }
 
 void Demo::run() {
@@ -685,6 +766,8 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     auto& [map, squad, idle] = *state_;
     const auto& grid = map->grid();
     const int steps = io.read(0, 4), count = io.read(0, 20000);
+    std::string response_mode;
+    if (!lockstep && !count && steps) input >> response_mode;
     const auto revision = map->revision();
     struct Action { int type, id, value; std::vector<std::int32_t> units; };
     std::vector<Action> actions;
@@ -740,7 +823,8 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     if (map->revision() != revision) squad.prepare_navigation();
     if (actions.size() > rejected.size()) idle = 0;
     output << "{\"frames\":[";
-    io.json_frame(squad, relocated);
+    bool wrote_frame = response_mode != "compact" || !state_->active();
+    if (wrote_frame) io.json_frame(squad, relocated);
     std::vector<Cell> before(squad.units().size());
     for (int i = 0; i < steps && (lockstep || state_->active()); ++i) {
         for (std::size_t unit = 0; unit < before.size(); ++unit) before[unit] = grid.id(squad.units()[unit].unit.position);
@@ -749,8 +833,9 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
             return cell == grid.id(state.unit.position);
         });
         idle = moved || squad.has_pending_work() ? 0 : std::min(16u, idle + 1);
-        output << ',';
+        if (wrote_frame) output << ',';
         io.json_frame(squad);
+        wrote_frame = true;
     }
     output << "],\"active\":" << (state_->active() ? "true" : "false") << ",\"rejected\":[";
     for (std::size_t i = 0; i < rejected.size(); ++i) output << (i ? "," : "") << rejected[i];

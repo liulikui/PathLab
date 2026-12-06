@@ -420,6 +420,8 @@ private:
     bool hierarchical() const noexcept;
     void refine(UnitState& state, const Graph& clearance);
     void repair_segment(UnitState& state, const Graph& live, const Graph& terrain);
+    void repair_grid_path(UnitState& state, const Graph& live);
+    std::uint32_t next_repair_stamp();
     bool cooperative_step(UnitState& state, const Graph& live, const Graph& terrain);
     bool reserve_passage(UnitState& state, const Graph& terrain);
     SearchResult segment_route(UnitState& state, Point from, Point goal, const Graph& clearance, bool prefetch = false);

@@ -66,7 +66,6 @@ public:
         if (static_centers_) {
             if (!static_centers_->open(id)) return false;
             if (!occupancy_) return true;
-            const auto p = point(id);
             const int side = low_ + high_ + 1;
             for (int dy = -low_; dy <= high_; ++dy) {
                 const Cell row = id + dy * width_ - low_;
@@ -75,6 +74,7 @@ public:
                 if (offset + side > 64) bits |= (*occupancy_)[(row >> 6) + 1] << (64 - offset);
                 bits &= (std::uint64_t{1} << side) - 1;
                 if (!bits) continue;
+                const auto p = point(id);
                 for (int dx = 0; dx < side; ++dx) {
                     if ((bits & (std::uint64_t{1} << dx)) && !excluded({p.x - low_ + dx, p.y + dy})) return false;
                 }
@@ -141,17 +141,17 @@ public:
         return view;
     }
     bool permits_step(Cell from, Point p, int dx, int dy) const noexcept {
-        return permits_step(from, p, dx, dy, [&](Cell cell) { return open(cell); });
+        return permits_step(from, dx, dy, [&](int ox, int oy) { return open(id({p.x + ox, p.y + oy})); });
     }
     template<class IsOpen>
-    bool permits_step(Cell from, Point p, int dx, int dy, const IsOpen& is_open) const noexcept {
+    bool permits_step(Cell from, int dx, int dy, const IsOpen& is_open) const noexcept {
         if (static_steps_ && !((*static_steps_)[from] & step_bit(dx, dy))) return false;
-        const auto next = id({p.x + dx, p.y + dy});
-        if (!is_open(next)) return false;
+        if (!is_open(dx, dy)) return false;
+        const auto next = from + dx + dy * width_;
         if (!dx || !dy) return cardinal(from, next);
-        const auto side_x = id({p.x + dx, p.y});
-        const auto side_y = id({p.x, p.y + dy});
-        return is_open(side_x) && is_open(side_y) && cardinal(from, side_x) && cardinal(from, side_y) &&
+        const auto side_x = from + dx;
+        const auto side_y = from + dy * width_;
+        return is_open(dx, 0) && is_open(0, dy) && cardinal(from, side_x) && cardinal(from, side_y) &&
                cardinal(side_x, next) && cardinal(side_y, next);
     }
     Edges neighbors(Cell cell) const noexcept override {
@@ -244,7 +244,8 @@ public:
         : graph_(static_cast<const TerrainGraph&>(graph)),
           x_(std::max(0, (start.x / span - 1) * span)), y_(std::max(0, (start.y / span - 1) * span)),
           width_(std::min(grid.width(), (start.x / span + 2) * span) - x_),
-          height_(std::min(grid.height(), (start.y / span + 2) * span) - y_), cache_(cache), tag_(stamp << 2) {}
+          height_(std::min(grid.height(), (start.y / span + 2) * span) - y_), stride_(grid.width()),
+          origin_(x_ + y_ * stride_), cache_(cache), tag_(stamp << 2) {}
 
     Cell size() const noexcept override { return width_ * height_; }
     Cell id(Point p) const noexcept override {
@@ -259,32 +260,40 @@ public:
     }
     bool open(Cell cell) const noexcept override {
         if (cell < 0 || cell >= size()) return false;
-        if (!cache_) return graph_.open(graph_.id(point(cell)));
-        auto& entry = cache_[cell];
-        if ((entry & ~std::uint32_t{3}) != tag_) {
-            entry = tag_ | (graph_.open(graph_.id(point(cell))) ? 2u : 1u);
-        }
-        return (entry & 2u) != 0;
+        const auto row = cell / width_;
+        return open_at(cell, origin_ + row * stride_ + cell - row * width_);
     }
     Edges neighbors(Cell cell) const noexcept override {
         Edges result;
-        if (!open(cell)) return result;
-        const auto p = point(cell);
-        const auto global = graph_.id(p);
-        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
-            if (!dx && !dy) continue;
-            const auto next = id({p.x + dx, p.y + dy});
-            if (next == no_cell) continue;
-            if (graph_.permits_step(global, p, dx, dy, [&](Cell candidate) {
-                return open(id(graph_.point(candidate)));
-            })) result.add(next, dx && dy ? 14 : 10);
+        if (cell < 0 || cell >= size()) return result;
+        const auto row = cell / width_;
+        const auto column = cell - row * width_;
+        const auto global = origin_ + row * stride_ + column;
+        if (!open_at(cell, global)) return result;
+        for (int dy = row > 0 ? -1 : 0; dy <= (row + 1 < height_ ? 1 : 0); ++dy) {
+            for (int dx = column > 0 ? -1 : 0; dx <= (column + 1 < width_ ? 1 : 0); ++dx) {
+                if (!dx && !dy) continue;
+                if (graph_.permits_step(global, dx, dy, [&](int ox, int oy) {
+                    return open_at(cell + ox + oy * width_, global + ox + oy * stride_);
+                })) result.add(cell + dx + dy * width_, dx && dy ? 14 : 10);
+            }
         }
         return result;
     }
 
 private:
+    bool open_at(Cell cell, Cell global) const noexcept {
+        if (!cache_) return graph_.open(global);
+        auto& entry = cache_[cell];
+        if ((entry & ~std::uint32_t{3}) != tag_) {
+            entry = tag_ | (graph_.open(global) ? 2u : 1u);
+        }
+        return (entry & 2u) != 0;
+    }
+
     const TerrainGraph& graph_;
-    int x_, y_, width_, height_;
+    int x_, y_, width_, height_, stride_;
+    Cell origin_;
     std::uint32_t* cache_;
     std::uint32_t tag_;
 };
@@ -654,9 +663,12 @@ Squad::Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& optio
     }
     command_revision_ = map_.revision();
     prepare_navigation();
+    if (hierarchical() || grid.size() >= large_repair_map) {
+        const int span = hierarchical() ? options_.hierarchy.sector_size : std::max(64, options_.hierarchy.sector_size);
+        const auto side = 3 * std::min(span, std::max(grid.width(), grid.height()));
+        repair_collision_cache_.resize(std::min(side, grid.width()) * std::min(side, grid.height()));
+    }
     if (hierarchical() && !units_.empty()) {
-        const auto side = 3 * options_.hierarchy.sector_size;
-        repair_collision_cache_.resize(side * side);
         predicted_motion_.reserve(units_.size() - 1);
     }
 }
@@ -1115,11 +1127,7 @@ void Squad::repair_segment(UnitState& state, const Graph& live, const Graph& ter
     const auto& grid = map_.grid();
     const int span = options_.hierarchy.sector_size;
     if (tick_ < repair.next_attempt) return;
-    if (++repair_collision_stamp_ == (1u << 30)) {
-        std::fill(repair_collision_cache_.begin(), repair_collision_cache_.end(), 0);
-        repair_collision_stamp_ = 1;
-    }
-    const RepairWindow window(live, grid, unit.position, span, repair_collision_cache_.data(), repair_collision_stamp_);
+    const RepairWindow window(live, grid, unit.position, span, repair_collision_cache_.data(), next_repair_stamp());
     StateHash nearby;
     for (const auto& other : units_) {
         if (&other == &state || occupancy_group(other.unit.layer) != occupancy_group(unit.layer)) continue;
@@ -1564,21 +1572,75 @@ bool Squad::try_push(std::size_t index, const std::vector<Point>& previous) {
     return true;
 }
 
+std::uint32_t Squad::next_repair_stamp() {
+    if (++repair_collision_stamp_ == (1u << 30)) {
+        std::fill(repair_collision_cache_.begin(), repair_collision_cache_.end(), 0);
+        repair_collision_stamp_ = 1;
+    }
+    return repair_collision_stamp_;
+}
+
+void Squad::repair_grid_path(UnitState& state, const Graph& live) {
+    const auto& unit = state.unit;
+    auto& repair = repairs_.try_emplace(unit.id, Repair{tick_, tick_ + 2}).first->second;
+    const bool persistent = tick_ - repair.blocked_since >= 8;
+    const std::uint64_t limit = persistent ? 384 : 192;
+    const auto budget = std::min({repair_work_, limit, options_.max_expanded ? options_.max_expanded : limit});
+    if (tick_ < repair.next_attempt || !budget) return;
+    repair.next_attempt = tick_ + 3;
+    const auto& grid = map_.grid();
+    const auto span = options_.hierarchy.sector_size;
+    // Let a short-lived conflict clear itself. Persistent conflicts can rejoin
+    // farther ahead, with the same shared expansion budget for the tick.
+    const RepairWindow window(live, grid, unit.position, persistent ? std::max(64, span) : span,
+                              repair_collision_cache_.data(), next_repair_stamp());
+    const auto phase = repair.next_candidate++ % 3;
+    const std::size_t short_range = 4 * unit_side(unit) + 8;
+    const std::size_t lookahead = persistent && phase < 2 ? std::size_t(span * (phase == 0 ? 2 : 1)) :
+        phase == 1 ? (short_range + 1) / 2 : short_range;
+    const auto from = window.id(unit.position);
+    auto next = state.path.end();
+    Point target = *state.goal;
+    if (!state.path.empty()) {
+        for (auto i = std::min(state.path.size(), lookahead); i > 0; --i) {
+            const auto candidate = state.path.begin() + i - 1;
+            const auto cell = window.id(*candidate);
+            if (cell == from || !window.open(cell)) continue;
+            target = *candidate;
+            next = candidate + 1;
+            break;
+        }
+    }
+    if (!window.open(window.id(target)) || window.id(target) == from) return;
+    auto detour = measured(state, tick_, options_.profile_timeline, "search / local grid repair", [&] {
+        return search(window, unit.position, target, {Algorithm::astar, budget});
+    });
+    repair_work_ -= detour.stats.expanded;
+    if (detour.status != SearchStatus::found || detour.path.size() < 2) return;
+    detour.path.erase(detour.path.begin());
+    detour.path.insert(detour.path.end(), next, state.path.end());
+    state.path = std::move(detour.path);
+}
+
 void Squad::recover_formation() {
     const auto& grid = map_.grid();
-    if (hierarchical()) {
-        if (options_.movement < RtsMovement::pibt && options_.avoidance != RtsAvoidance::adaptive) return;
+    const bool hierarchy = hierarchical();
+    if (hierarchy || grid.size() >= large_repair_map) {
+        if (hierarchy && options_.movement < RtsMovement::pibt && options_.avoidance != RtsAvoidance::adaptive) return;
         for (auto& state : units_) {
             if (!state.goal || !state.target) continue;
             const auto start = grid.id(state.unit.position), goal = grid.id(*state.goal);
             const auto span = options_.hierarchy.sector_size;
             const auto clicked = grid.id(*state.target);
             const auto target = state.target_redirected ? goal : clicked;
-            if (start == goal || grid.estimate(start, target) > 10u * (2 * span + unit_side(state.unit))) continue;
+            const auto nearby_slot = hierarchy ? grid.estimate(start, target) <= 10u * (2 * span + unit_side(state.unit)) :
+                grid.estimate(start, goal) <= 10u * (4 * unit_side(state.unit) + 4);
+            if (start == goal || !nearby_slot) continue;
             const auto graph = movement_graph(state);
-            const RepairWindow window(graph, grid, state.unit.position, span);
             const auto work = std::min<std::uint64_t>(repair_work_, 256);
             if (!work) return;
+            const RepairWindow window(graph, grid, state.unit.position, span,
+                                      repair_collision_cache_.data(), next_repair_stamp());
             const auto root = window.id(state.unit.position);
             std::vector<Cell> parent(window.size(), no_cell), reached{root};
             std::vector<Cost> distances(window.size(), 0);
@@ -1791,6 +1853,9 @@ void Squad::step() {
             if (terrain) {
                 refined_segment = true;
                 repair_segment(state, graph, *terrain);
+                if (state.path.empty() || !permits(graph, unit.position, state.path.front())) continue;
+            } else if (grid.size() >= large_repair_map) {
+                repair_grid_path(state, graph);
                 if (state.path.empty() || !permits(graph, unit.position, state.path.front())) continue;
             } else {
                 state.waypoints.clear();

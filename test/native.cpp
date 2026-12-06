@@ -481,6 +481,49 @@ void rts_placement_test() {
             "RTS group copy partially changed a full map");
 }
 
+void large_grid_crossing_repair_test() {
+    const RtsMap map(2048, 2048);
+    RtsOptions options;
+    options.shared_unit_occupancy = true;
+    std::vector<Unit> units;
+    std::array<std::vector<std::int32_t>, 2> teams;
+    for (int team = 0; team < 2; ++team) {
+        for (int i = 0; i < 21; ++i) {
+            const int id = team * 21 + i + 1;
+            teams[team].push_back(id);
+            units.push_back({id, {216 + team * 76 + 4 * (i % 7), 952 + 4 * (i / 7)}, Layer::ground, 0, 3});
+        }
+    }
+    Squad first(map, units, options);
+    options.profile_timeline = true;
+    Squad replay(map, units, options);
+    for (auto* squad : {&first, &replay}) {
+        squad->command({304, 960}, teams[0]);
+        squad->command({224, 960}, teams[1]);
+    }
+    bool repaired = false, arrived = false;
+    for (int i = 0; i < 320 && !arrived; ++i) {
+        first.step();
+        replay.step();
+        require(first.state_hash() == replay.state_hash(), "Grid crossing repair diverged with profiling enabled");
+        std::set<Cell> occupied;
+        arrived = true;
+        for (const auto& state : first.units()) {
+            require(state.performance.at("search / A*").calls == 1,
+                    "Grid crossing started another full-map A* inside a simulation step");
+            repaired |= state.performance.count("search / local grid repair") != 0;
+            const auto position = state.unit.position;
+            arrived &= state.goal && map.grid().id(position) == map.grid().id(*state.goal);
+            for (const auto cell : map.footprint_cells_side(position, state.unit.footprint_side))
+                require(occupied.insert(cell).second, "Crossing formations overlapped");
+        }
+    }
+    require(repaired && arrived, "Two large-grid formations did not cross and reach their slots");
+    for (const auto& state : first.units())
+        require(state.unit.id <= 21 ? state.unit.position.x > 267 : state.unit.position.x < 267,
+                "A unit stopped on the wrong side of the crossing");
+}
+
 void large_rts_direct_test() {
     RtsMap map(512, 512);
     RtsOptions options;
@@ -1006,6 +1049,7 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         rts_algorithm_extensions();
         rts_coordinated_movement_tests();
         rts_placement_test();
+        large_grid_crossing_repair_test();
         collision_tests();
         group_move_test();
         mixed_formation_test();

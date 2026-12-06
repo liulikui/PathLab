@@ -52,6 +52,9 @@ export function startNativeRts(scenario, bytes) {
 }
 
 export function stepNativeRts(session, steps, actions = [], lockstep = false) {
+  if (!actions.length && steps && !lockstep) {
+    return request([steps, 0, 'compact'], '/api/rts/step/' + session);
+  }
   return request([steps, actions.length, ...actions.flatMap(action => action.ids ?
     [action.type, ...xyz(action.target), ...(action.anchor ? [action.anchor] : []), action.ids.length, ...action.ids] :
     [action.type, action.id, action.value])],
