@@ -27,6 +27,8 @@ const operationNames = {
   'Hierarchy::replan around blockage': '避开被占用的跨区口，重算抽象路线',
   'Hierarchy::refine replan': '在 3×3 分区内细化绕行后的首段',
   'Hierarchy::straight stage': '检查当前阶段点能否直达',
+  'Hierarchy::portal shortcut': '在九宫格内尝试跳过门户',
+  'Hierarchy::portal prefetch': '预取跨门户捷径',
   'RtsMap::occupancy_view': '读取预建地形与实时占格',
   'search / local stage repair': '在 3×3 分区内接回原路径阶段点',
   'search / local grid repair': '在局部窗口内接回原网格路径',

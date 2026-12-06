@@ -1,5 +1,5 @@
 #include "pathlab/pathlab.hpp"
-#include "grid_path.hpp"
+#include "hierarchy_path.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -90,11 +90,7 @@ bool append_local(const Grid& grid, const Sector& sector, Cell from, Cell to, Se
                   const Graph* movement = nullptr) {
     if (from == to) return true;
     const auto can_step = [&](Point a, Point b) {
-        if (sector.clear) return true;
-        const auto source = grid.id(a), target = grid.id(b);
-        if (!movement) return grid.neighbor(source, b.x - a.x, b.y - a.y) == target;
-        const auto edges = movement->neighbors(source);
-        return std::any_of(edges.begin(), edges.end(), [target](Edge edge) { return edge.cell == target; });
+        return sector.clear || detail::grid_step(grid, movement, a, b);
     };
     std::vector<Point> local;
     if (detail::straight_grid_path(grid.point(from), grid.point(to), can_step, local)) {
@@ -558,17 +554,19 @@ struct Hierarchy::Implementation {
         WorkBuffer<NodeId> route;
         for (NodeId id = end; id != origin; id = parents[id].id) route.push_back(id);
         std::reverse(route.begin(), route.end());
+        std::vector<Point> stages;
+        auto& points = waypoints ? *waypoints : stages;
+        Cell previous = start;
+        auto append = [&](Cell next) {
+            if (next != previous) points.push_back(grid.point(next));
+            previous = next;
+        };
+        for (const auto node : route) {
+            if (hpa) append(cell(node));
+            else { append(parents[node].exit); append(parents[node].entry); }
+        }
+        append(goal);
         if (waypoints) {
-            Cell previous = start;
-            auto append = [&](Cell next) {
-                if (next != previous) waypoints->push_back(grid.point(next));
-                previous = next;
-            };
-            for (const auto node : route) {
-                if (hpa) append(cell(node));
-                else { append(parents[node].exit); append(parents[node].entry); }
-            }
-            append(goal);
             result.status = SearchStatus::found;
             return result;
         }
@@ -587,14 +585,18 @@ struct Hierarchy::Implementation {
             }
             current = next;
         };
-        for (const auto node : route) {
-            if (hpa) refine(cell(node));
-            else {
-                refine(parents[node].exit);
-                refine(parents[node].entry);
+        for (std::size_t stage = 0; stage < stages.size();) {
+            if (stage + 1 < stages.size()) {
+                const auto from = grid.point(current);
+                const detail::SectorWindow window(grid, movement ? *movement : static_cast<const Graph&>(grid), from, span);
+                if (detail::append_portal_shortcut(window, stages, stage, budget, result,
+                    [&](Point a, Point b) { return detail::grid_step(grid, movement.get(), a, b); })) {
+                    current = grid.id(result.path.back());
+                    continue;
+                }
             }
+            refine(grid.id(stages[stage++]));
         }
-        refine(goal);
         result.status = SearchStatus::found;
         result.stats.refined = result.path.size();
         if (report) for (const auto p : result.path) report({EventType::refine, grid.id(p)});

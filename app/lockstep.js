@@ -1,7 +1,7 @@
 import { MapGrid, TileMap } from './map-model.js';
 import { encodeRtsScenario, rtsAlgorithmIds, spaceIds } from './native.js';
 
-const protocol = 14;
+const protocol = 15;
 
 async function post(path, body, binary = false, keepalive = false) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-PathLab': '1' }, body, keepalive });

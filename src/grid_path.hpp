@@ -80,10 +80,9 @@ inline Cost grid_path_cost(const Graph& graph, const std::vector<Point>& path) {
 }
 
 template<class CanStep>
-void smooth_grid_path(std::vector<Point>& path, const CanStep& can_step) {
-    if (path.size() < 4) return;
-    unsigned remaining = 256;
-    constexpr std::size_t lookahead = 12;
+void smooth_grid_path(std::vector<Point>& path, const CanStep& can_step, unsigned& remaining,
+                      std::size_t lookahead) {
+    if (path.size() < 4 || !remaining) return;
     std::vector<Point> result{path.front()}, line;
     result.reserve(path.size());
     for (std::size_t current = 0; current + 1 < path.size();) {
@@ -101,6 +100,12 @@ void smooth_grid_path(std::vector<Point>& path, const CanStep& can_step) {
         current = next;
     }
     path = std::move(result);
+}
+
+template<class CanStep>
+void smooth_grid_path(std::vector<Point>& path, const CanStep& can_step) {
+    unsigned remaining = 256;
+    smooth_grid_path(path, can_step, remaining, 12);
 }
 
 } // namespace pathlab::detail

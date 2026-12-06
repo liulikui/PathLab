@@ -413,7 +413,8 @@ void incremental_test() {
         }
         units.step();
         require(std::all_of(units.units().begin(), units.units().end(), [](const auto& state) {
-            return state.next_waypoint == 1;
+            return state.next_waypoint > 0 && !state.path.empty() &&
+                state.next_waypoint < state.waypoints.size();
         }), "Both units should prepare their first segment on the first tick");
         require(map.grid().id(units.units()[0].unit.position) != map.grid().id({2, 5}) &&
                 map.grid().id(units.units()[1].unit.position) != map.grid().id({2, 8}),
@@ -742,7 +743,7 @@ void segment_prefetch_test() {
             bool refined = false;
             for (const auto& call : unit.profile_timeline.back().calls) {
                 const auto& name = unit.profile_apis.at(call.api);
-                if (name == "Hierarchy::prefetch") prefetched = true;
+                if (name == "Hierarchy::prefetch" || name == "Hierarchy::portal prefetch") prefetched = true;
                 if (name == "Hierarchy::straight stage") checked_straight = true;
                 if (name == "Hierarchy::refine") refined = true;
                 if (name == "Hierarchy::prefetch" || name == "Hierarchy::refine") segments += call.total.calls;
@@ -794,6 +795,66 @@ void hierarchical_straight_stage_test() {
         const auto& arrived = detour.units()[0];
         require(terrain->id(arrived.unit.position) == terrain->id(target) && arrived.performance.count("Hierarchy::refine"),
                 "Blocked straight stage did not fall back to local refinement");
+    }
+}
+
+void hierarchical_portal_shortcut_test() {
+    const Point from{24, 4}, to{42, 4};
+    for (const auto method : {Abstraction::hpa, Abstraction::mma}) {
+        for (const bool blocked : {false, true}) {
+            Grid grid(128, 128);
+            RtsMap map(128, 128);
+            if (blocked) {
+                grid.set_blocked({29, 4});
+                map.set_tile({29, 4}, {0, false, true, false});
+            }
+            const auto centers = grid.with_footprint(3);
+            HierarchyOptions hierarchy;
+            hierarchy.hpa_portals = HpaPortals::midpoint;
+            Hierarchy index(centers, method, hierarchy);
+            const auto abstract = index.plan(from, to);
+            require(abstract.status == SearchStatus::found && abstract.waypoints.size() >= 3,
+                    "Portal shortcut fixture did not produce an abstract crossing");
+            const auto result = index.find(from, to);
+            const auto best = search(centers, from, to, {Algorithm::astar});
+            require(result.status == SearchStatus::found && result.cost == best.cost &&
+                    (blocked ? result.stats.expanded > 0 : result.stats.expanded == 0) &&
+                    result.stats.expanded <= 128, "Cross-portal shortcut was not found within budget");
+            check_path(centers, result);
+            if (blocked) {
+                const auto capped = index.find(from, to, 8);
+                require(capped.status == SearchStatus::found && capped.cost > result.cost && capped.stats.expanded <= 8,
+                        "Portal refinement did not fall back with a small shortcut budget");
+                check_path(centers, capped);
+            }
+
+            RtsOptions options;
+            options.algorithm = method == Abstraction::hpa ? RtsAlgorithm::hpa : RtsAlgorithm::mma;
+            options.hierarchy = hierarchy;
+            options.incremental_hierarchy = true;
+            const std::vector<Unit> units{{1, from, Layer::ground, 0, 3}};
+            Squad squad(map, units, options);
+            options.profile_timeline = true;
+            Squad replay(map, units, options);
+            squad.command(to);
+            replay.command(to);
+            require(squad.units()[0].path.empty(), "RTS portal shortcut eagerly refined the whole command");
+            SearchResult traversed;
+            traversed.path.push_back(from);
+            traversed.cost = 0;
+            for (int tick = 0; tick < 40 && centers.id(traversed.path.back()) != centers.id(to); ++tick) {
+                squad.step();
+                replay.step();
+                require(squad.state_hash() == replay.state_hash(), "Portal shortcut changed with profiling enabled");
+                const auto position = squad.units()[0].unit.position;
+                if (centers.id(position) == centers.id(traversed.path.back())) continue;
+                traversed.cost += centers.estimate(centers.id(traversed.path.back()), centers.id(position));
+                traversed.path.push_back(position);
+            }
+            require(centers.id(traversed.path.back()) == centers.id(to) && traversed.cost == result.cost,
+                    "RTS did not follow the local portal shortcut");
+            check_path(centers, traversed);
+        }
     }
 }
 
@@ -1095,6 +1156,7 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         hierarchical_avoidance_test();
         segment_prefetch_test();
         hierarchical_straight_stage_test();
+        hierarchical_portal_shortcut_test();
         sc2_push_test();
         lockstep_hash_test();
         rts_tests();

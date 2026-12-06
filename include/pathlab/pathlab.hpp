@@ -428,6 +428,7 @@ private:
     bool cooperative_step(UnitState& state, const Graph& live, const Graph& terrain);
     bool reserve_passage(UnitState& state, const Graph& terrain);
     SearchResult segment_route(UnitState& state, Point from, Point goal, const Graph& clearance, bool prefetch = false);
+    SearchResult next_segment(UnitState& state, Point from, const Graph& clearance, bool prefetch = false);
     SearchResult experimental_segment(const Unit& unit, Point from, Point goal);
     void prefetch_segment(UnitState& state, const Graph& terrain);
     void recover_formation();
@@ -465,6 +466,8 @@ private:
     std::map<Passage, Reservation> reservations_;
     std::map<Passage, std::map<std::int32_t, PassageWait>> passage_waiters_;
     std::uint64_t repair_work_ = 0;
+    std::uint64_t shortcut_expansions_ = 0;
+    unsigned shortcut_checks_ = 0, shortcut_searches_ = 0;
     detail::Buffer<std::uint32_t, MemoryKind::workspace> repair_collision_cache_;
     std::uint32_t repair_collision_stamp_ = 0;
     static constexpr int cooperative_horizon_ = 4;

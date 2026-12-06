@@ -17,7 +17,7 @@ struct Action {
     std::vector<std::int32_t> units;
 };
 
-constexpr int version = 14;
+constexpr int version = 15;
 constexpr int max_players = 4;
 constexpr auto frame_interval = std::chrono::milliseconds(100);
 

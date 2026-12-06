@@ -1,5 +1,5 @@
 #include "pathlab/pathlab.hpp"
-#include "grid_path.hpp"
+#include "hierarchy_path.hpp"
 #include "coordination.hpp"
 #include "navigation_query.hpp"
 
@@ -477,6 +477,8 @@ SearchResult rts_route(const Graph& graph, Point start, Point goal,
     if (space != RtsSpace::automatic && (extended_route(options.algorithm) || options.space != RtsSpace::automatic)) {
         const auto fallback = Hierarchy(centers, space == RtsSpace::mma ? Abstraction::mma : Abstraction::hpa, options.hierarchy,
             terrain.flat() ? nullptr : std::make_shared<TerrainGraph>(terrain));
+        if (space != RtsSpace::haa && options.algorithm == RtsAlgorithm::astar)
+            return fallback.find(start, goal, options.max_expanded);
         const auto plan = space == RtsSpace::haa && terrain.flat()
             ? AnnotatedHierarchy(centers, {1}, options.hierarchy).plan(start, goal, 1, options.max_expanded)
             : fallback.plan(start, goal, options.max_expanded);
@@ -486,8 +488,17 @@ SearchResult rts_route(const Graph& graph, Point start, Point goal,
         result.cost = 0;
         auto current = start;
         const auto span = options.hierarchy.sector_size;
-        for (const auto next : plan.waypoints) {
+        for (std::size_t stage = 0; stage < plan.waypoints.size();) {
             SearchResult part;
+            if (space != RtsSpace::haa && stage + 1 < plan.waypoints.size()) {
+                const RepairWindow window(terrain, centers, current, span);
+                if (detail::append_portal_shortcut(window, plan.waypoints, stage, options.max_expanded, result,
+                    [&](Point a, Point b) { return permits(terrain, a, b); })) {
+                    current = result.path.back();
+                    continue;
+                }
+            }
+            const auto next = plan.waypoints[stage++];
             if (current.x / span == next.x / span && current.y / span == next.y / span) {
                 const Point origin{current.x / span * span, current.y / span * span};
                 const auto crop = sector_clearance(terrain, centers, origin, span);
@@ -1110,16 +1121,38 @@ SearchResult Squad::segment_route(UnitState& state, Point from, Point goal, cons
     return measured(state, tick_, options_.profile_timeline, "Hierarchy::refine", detailed);
 }
 
+SearchResult Squad::next_segment(UnitState& state, Point from, const Graph& clearance, bool prefetch) {
+    const auto space = route_space(options_);
+    if ((space == RtsSpace::hpa || space == RtsSpace::mma) && shortcut_checks_ &&
+        state.next_waypoint + 1 < state.waypoints.size()) {
+        const auto cap = options_.max_expanded ? std::min(shortcut_expansions_, options_.max_expanded) : shortcut_expansions_;
+        detail::PortalShortcutBudget work{shortcut_checks_, cap, shortcut_searches_};
+        auto shortcut = measured(state, tick_, options_.profile_timeline,
+            prefetch ? "Hierarchy::portal prefetch" : "Hierarchy::portal shortcut", [&] {
+                const RepairWindow window(clearance, map_.grid(), from, options_.hierarchy.sector_size,
+                                          repair_collision_cache_.data(), next_repair_stamp());
+                return detail::portal_shortcut(window, from, state.waypoints, state.next_waypoint, work,
+                    [&](Point a, Point b) { return permits(clearance, a, b); });
+            });
+        shortcut_expansions_ -= cap - work.expansions;
+        shortcut_checks_ = work.ray_checks;
+        shortcut_searches_ = work.searches;
+        if (shortcut.status == SearchStatus::found) return shortcut;
+    }
+    auto segment = segment_route(state, from, state.waypoints[state.next_waypoint], clearance, prefetch);
+    if (segment.status == SearchStatus::found) ++state.next_waypoint;
+    return segment;
+}
+
 void Squad::refine(UnitState& state, const Graph& clearance) {
     const auto& grid = map_.grid();
     const auto position = state.unit.position;
     while (state.next_waypoint < state.waypoints.size() &&
            grid.id(state.waypoints[state.next_waypoint]) == grid.id(position)) ++state.next_waypoint;
     if (state.next_waypoint == state.waypoints.size()) return;
-    auto segment = segment_route(state, position, state.waypoints[state.next_waypoint], clearance);
+    auto segment = next_segment(state, position, clearance);
     if (segment.status != SearchStatus::found) return;
     state.path.assign(segment.path.begin() + 1, segment.path.end());
-    ++state.next_waypoint;
 }
 
 void Squad::repair_segment(UnitState& state, const Graph& live, const Graph& terrain) {
@@ -1789,15 +1822,17 @@ void Squad::recover_formation() {
 
 void Squad::prefetch_segment(UnitState& state, const Graph& terrain) {
     if (state.path.empty() || state.path.size() > 2 || state.next_waypoint >= state.waypoints.size()) return;
-    auto segment = segment_route(state, state.path.back(), state.waypoints[state.next_waypoint], terrain, true);
+    auto segment = next_segment(state, state.path.back(), terrain, true);
     if (segment.status != SearchStatus::found) return;
     state.path.insert(state.path.end(), segment.path.begin() + 1, segment.path.end());
-    ++state.next_waypoint;
 }
 
 void Squad::step() {
     ++tick_;
     repair_work_ = repair_work_per_tick;
+    shortcut_checks_ = detail::portal_ray_budget;
+    shortcut_expansions_ = detail::portal_expansion_budget;
+    shortcut_searches_ = detail::portal_searches_per_tick;
     abstract_repair_used_ = false;
     if (command_revision_ != map_.revision()) {
         prepare_navigation();

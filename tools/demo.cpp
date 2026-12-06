@@ -1,5 +1,6 @@
 #include "demo.h"
 #include "pathlab/pathlab.hpp"
+#include "../src/hierarchy_path.hpp"
 #include "../src/navigation_query.hpp"
 
 #include <algorithm>
@@ -212,7 +213,8 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
     const auto cap = static_cast<std::uint64_t>(budget);
     const SearchOptions options{static_cast<Algorithm>(algorithm >= 6 ? algorithm - 2 : algorithm), cap, trace, scan_trace};
     SearchResult result;
-    if (clearance) {
+    if (clearance && !annotated && algorithm == 0) result = index->find(start, goal, cap, trace);
+    else if (clearance) {
         const auto plan = annotated ? annotated->plan(start, goal, side, cap, trace) : index->plan(start, goal, cap, trace);
         result.status = plan.status;
         result.stats = plan.stats;
@@ -221,8 +223,17 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
             result.cost = 0;
             auto from = start;
             const int span = settings.sector_size;
-            for (const auto to : plan.waypoints) {
+            for (std::size_t stage = 0; stage < plan.waypoints.size();) {
                 SearchResult part;
+                if (!annotated && stage + 1 < plan.waypoints.size()) {
+                    const detail::SectorWindow window(*clearance, *clearance, from, span);
+                    if (detail::append_portal_shortcut(window, plan.waypoints, stage, cap, result,
+                        [&](Point a, Point b) { return detail::grid_step(*clearance, nullptr, a, b); })) {
+                        from = result.path.back();
+                        continue;
+                    }
+                }
+                const auto to = plan.waypoints[stage++];
                 if (from.x / span == to.x / span && from.y / span == to.y / span) {
                     const Point origin{from.x / span * span, from.y / span * span};
                     Grid crop(std::min(span, grid.width() - origin.x), std::min(span, grid.height() - origin.y));
