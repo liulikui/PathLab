@@ -429,6 +429,58 @@ void incremental_test() {
     }
 }
 
+void rts_placement_test() {
+    RtsMap map(128, 128);
+    for (int y = 0; y < 128; ++y) map.set_tile({64, y}, {0, false, true, false});
+    RtsOptions options;
+    options.algorithm = RtsAlgorithm::mma;
+    options.shared_unit_occupancy = true;
+    std::vector<Unit> units;
+    for (int i = 0; i < 40; ++i)
+        units.push_back({i + 1, {8 + 5 * (i % 10), 8 + 5 * (i / 10)}, Layer::ground, 0, 3});
+    Squad first(map, units, options), second(map, units, options);
+    first.command({50, 60}, {40});
+    second.command({50, 60}, {40});
+    const auto copies = first.place_units({95, 45}, 39, {39, 38}, true);
+    require(copies == std::vector<std::int32_t>{41, 42} &&
+            copies == second.place_units({95, 45}, 39, {38, 39}, true), "RTS copies did not receive stable IDs");
+    require(first.units().size() == 42 && !first.units()[37].target && !first.units()[38].target &&
+            first.units()[39].target && !first.units()[40].target && !first.units()[41].target &&
+            map.grid().id(first.units()[40].unit.position) == map.grid().id({90, 45}) &&
+            map.grid().id(first.units()[41].unit.position) == map.grid().id({95, 45}),
+            "RTS copies were not instantly placed in formation");
+    const auto before_wall = first.state_hash();
+    require(first.place_units({64, 50}, 40, {40}).empty() && first.state_hash() == before_wall,
+            "RTS placement into a wall changed the squad");
+    const auto relocated = first.place_units({101, 60}, 40, {40});
+    require(relocated == std::vector<std::int32_t>{40} &&
+            relocated == second.place_units({101, 60}, 40, {40}) &&
+            map.grid().id(first.units()[39].unit.position) == map.grid().id({101, 60}) &&
+            !first.units()[39].target && !first.units()[39].goal && first.units()[39].path.empty(),
+            "RTS drag did not place immediately across the wall and clear the old route");
+    for (int i = 0; i < 3; ++i) {
+        first.step();
+        second.step();
+        std::set<Cell> occupied;
+        for (const auto& state : first.units()) {
+            require(state.unit.footprint_side == 3, "RTS copy did not inherit footprint");
+            for (const auto cell : map.footprint_cells_side(state.unit.position, state.unit.footprint_side))
+                require(occupied.insert(cell).second, "RTS copied units overlapped another unit");
+        }
+        require(first.state_hash() == second.state_hash(), "RTS copies caused lockstep divergence");
+    }
+    require(map.grid().id(first.units()[39].unit.position) == map.grid().id({101, 60}),
+            "RTS placement resumed the cancelled route");
+
+    RtsMap tight(5, 5);
+    std::vector<Unit> almost_full;
+    for (int id = 0; id < 24; ++id) almost_full.push_back({id + 1, {id % 5, id / 5}, Layer::ground, 0, 1});
+    Squad packed(tight, almost_full);
+    const auto before = packed.state_hash();
+    require(packed.place_units({4, 4}, 1, {1, 2}, true).empty() && packed.state_hash() == before,
+            "RTS group copy partially changed a full map");
+}
+
 void large_rts_direct_test() {
     RtsMap map(512, 512);
     RtsOptions options;
@@ -953,6 +1005,7 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         navigation_mesh_tests();
         rts_algorithm_extensions();
         rts_coordinated_movement_tests();
+        rts_placement_test();
         collision_tests();
         group_move_test();
         mixed_formation_test();

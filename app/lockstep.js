@@ -1,7 +1,7 @@
 import { MapGrid, TileMap } from './map-model.js';
 import { encodeRtsScenario, rtsAlgorithmIds, spaceIds } from './native.js';
 
-const protocol = 11;
+const protocol = 13;
 
 async function post(path, body, binary = false, keepalive = false) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-PathLab': '1' }, body, keepalive });
@@ -40,13 +40,15 @@ export const leaveRoom = peer => post(peerPath(peer, 'leave'), peer.token, false
 
 export function submitFrame(peer, frame, hash, actions) {
   return post(peerPath(peer, 'frame'), [peer.token, frame, hash, actions.length,
-    ...actions.flatMap(action => action.type === 0 ? [0, action.target.x, action.target.y, action.target.z ?? 0, action.mask] :
-      [action.type, action.id, action.value, 0, 0])].join(' '));
+    ...actions.flatMap(action => action.ids ?
+      [action.type, action.target.x, action.target.y, action.target.z ?? 0, ...(action.anchor ? [action.anchor] : []),
+        action.ids.length, ...action.ids] :
+      [action.type, action.id, action.value])].join(' '));
 }
 
 export function unpackActions(rows) {
-  return rows.map(([type, a, b, c, d]) => type === 0 ?
-    { type, target: { x: a, y: b, z: c }, mask: d } : { type, id: a, value: b });
+  return rows.map(([type, a, b, c, d, anchor]) => type === 0 || type === 7 ?
+    { type, target: { x: a, y: b, z: c }, ids: d, anchor } : { type, id: a, value: b });
 }
 
 export function decodeRoomMap(buffer) {
@@ -69,7 +71,7 @@ export function decodeRoomMap(buffer) {
     return value;
   };
   const buildings = Array.from({ length: read(0, width * height) }, () => read(0, width * height - 1));
-  const units = Array.from({ length: read(1, 16) }, (_, index) => ({
+  const units = Array.from({ length: read(1, width * height) }, (_, index) => ({
     id: index + 1, position: { x: read(0, width - 1), y: read(0, height - 1), z: read(0, 0) },
     layer: read(0, 1) ? 'air' : 'ground', side: read(1, 7),
   }));

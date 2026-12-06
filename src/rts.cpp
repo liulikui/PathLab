@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_set>
 
 namespace pathlab {
 namespace {
@@ -633,21 +635,23 @@ Squad::Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& optio
     set_movement_rule(options_.movement);
     set_avoidance(options_.avoidance);
     std::sort(units.begin(), units.end(), [](const Unit& a, const Unit& b) { return a.id < b.id; });
-    std::array<std::vector<Cell>, 2> occupied;
+    const auto& grid = map_.grid();
+    std::map<std::pair<Layer, int>, std::shared_ptr<const Graph>> spawn_graphs;
+    units_.reserve(units.size());
     for (const auto unit : units) {
-        auto& layer_cells = occupied[occupancy_group(unit.layer)];
-        const auto graph = map_.graph(unit.layer, unit.radius, layer_cells, unit_side(unit));
-        if ((!units_.empty() && units_.back().unit.id == unit.id) || !graph->open(graph->id(unit.position))) {
+        const auto [entry, inserted] = spawn_graphs.try_emplace({unit.layer, unit_side(unit)});
+        if (inserted) entry->second = map_.graph(unit.layer, unit.radius, {}, unit_side(unit));
+        const auto& graph = *entry->second;
+        const auto cells = map_.footprint_cells_side(unit.position, unit_side(unit));
+        if ((!units_.empty() && units_.back().unit.id == unit.id) || !graph.open(graph.id(unit.position)) ||
+            std::any_of(cells.begin(), cells.end(), [&](Cell cell) { return occupied_cell(unit.layer, cell); })) {
             throw std::invalid_argument("Invalid or overlapping unit spawn");
         }
-        const auto cells = map_.footprint_cells_side(unit.position, unit_side(unit));
-        layer_cells.insert(layer_cells.end(), cells.begin(), cells.end());
+        auto& occupied = occupied_[occupancy_group(unit.layer)];
+        if (occupied.empty()) occupied.resize((grid.size() + 63) / 64);
+        mark_occupancy(unit, true);
         units_.push_back({unit, std::nullopt, {}});
     }
-    for (std::size_t group = 0; group < occupied.size(); ++group) {
-        if (!occupied[group].empty()) occupied_[group].resize((map_.grid().size() + 63) / 64);
-    }
-    for (const auto& state : units_) mark_occupancy(state.unit, true);
     command_revision_ = map_.revision();
     prepare_navigation();
     if (hierarchical() && !units_.empty()) {
@@ -751,8 +755,10 @@ void Squad::command(Point target) {
 
 void Squad::command(Point target, const std::vector<std::int32_t>& selected_ids) {
     if (map_.grid().id(target) == no_cell) throw std::out_of_range("Target outside map");
-    for (auto& state : units_) {
-        if (std::find(selected_ids.begin(), selected_ids.end(), state.unit.id) != selected_ids.end()) state.target = target;
+    for (const auto id : selected_ids) {
+        const auto state = std::lower_bound(units_.begin(), units_.end(), id,
+            [](const UnitState& unit, std::int32_t key) { return unit.unit.id < key; });
+        if (state != units_.end() && state->unit.id == id) state->target = target;
     }
     if (command_revision_ != map_.revision()) {
         std::vector<std::int32_t> active;
@@ -763,14 +769,80 @@ void Squad::command(Point target, const std::vector<std::int32_t>& selected_ids)
     }
 }
 
+std::vector<std::int32_t> Squad::place_units(Point target, std::int32_t anchor,
+                                              const std::vector<std::int32_t>& selected_ids, bool duplicate) {
+    const auto& grid = map_.grid();
+    if (grid.id(target) == no_cell || units_.empty()) return {};
+    const std::set<std::int32_t> sources(selected_ids.begin(), selected_ids.end());
+    if (!sources.count(anchor)) return {};
+    const auto last_id = units_.back().unit.id;
+    if (duplicate && std::int64_t(last_id) + static_cast<std::int64_t>(sources.size()) > std::numeric_limits<std::int32_t>::max())
+        return {};
+    std::vector<std::size_t> indices;
+    Point origin;
+    std::array<std::unordered_set<Cell>, 2> vacated, destinations;
+    for (const auto id : sources) {
+        const auto state = std::lower_bound(units_.begin(), units_.end(), id,
+            [](const UnitState& unit, std::int32_t key) { return unit.unit.id < key; });
+        if (state == units_.end() || state->unit.id != id) return {};
+        indices.push_back(static_cast<std::size_t>(state - units_.begin()));
+        const auto& unit = state->unit;
+        if (id == anchor) origin = unit.position;
+        if (!duplicate) {
+            const auto cells = map_.footprint_cells_side(unit.position, unit_side(unit));
+            vacated[occupancy_group(unit.layer)].insert(cells.begin(), cells.end());
+        }
+    }
+    prepare_navigation();
+    std::vector<Unit> placed;
+    std::vector<std::int32_t> ids;
+    placed.reserve(indices.size());
+    ids.reserve(indices.size());
+    for (const auto index : indices) {
+        auto unit = units_[index].unit;
+        unit.position.x += target.x - origin.x;
+        unit.position.y += target.y - origin.y;
+        if (!static_graph(unit).open(grid.id(unit.position))) return {};
+        const auto group = occupancy_group(unit.layer);
+        const auto cells = map_.footprint_cells_side(unit.position, unit_side(unit));
+        for (const auto cell : cells) {
+            if ((occupied_cell(unit.layer, cell) && !vacated[group].count(cell)) ||
+                !destinations[group].insert(cell).second) return {};
+        }
+        if (duplicate) unit.id = last_id + static_cast<std::int32_t>(placed.size() + 1);
+        placed.push_back(unit);
+        ids.push_back(unit.id);
+    }
+    if (duplicate) {
+        units_.reserve(units_.size() + placed.size());
+        for (const auto& unit : placed) units_.push_back({unit, std::nullopt, {}});
+    } else {
+        pending_plans_.erase(std::remove_if(pending_plans_.begin(), pending_plans_.end(),
+            [&](auto id) { return sources.count(id); }), pending_plans_.end());
+        for (const auto index : indices) mark_occupancy(units_[index].unit, false);
+        for (std::size_t i = 0; i < indices.size(); ++i) {
+            auto& state = units_[indices[i]];
+            reset_route(state);
+            incremental_stages_.erase(state.unit.id);
+            state.target.reset();
+            state.pushed_by.reset();
+            state.target_redirected = false;
+            state.unit = placed[i];
+        }
+    }
+    for (const auto& unit : placed) mark_occupancy(unit, true);
+    return ids;
+}
+
 void Squad::plan(const std::vector<std::int32_t>& selected_ids) {
     const auto& grid = map_.grid();
     idle_steps_ = 0;
     command_revision_ = map_.revision();
     prepare_navigation();
     std::array<std::set<Cell>, 2> claimed;
+    const std::unordered_set<std::int32_t> chosen(selected_ids.begin(), selected_ids.end());
     const auto selected = [&](const auto& state) {
-        return state.target && std::find(selected_ids.begin(), selected_ids.end(), state.unit.id) != selected_ids.end();
+        return state.target && chosen.count(state.unit.id);
     };
     for (const auto& state : units_) {
         if (selected(state) || std::find(pending_plans_.begin(), pending_plans_.end(), state.unit.id) != pending_plans_.end()) continue;
@@ -1397,6 +1469,11 @@ const TerrainGraph& Squad::static_graph(const Unit& unit) const {
 TerrainGraph Squad::movement_graph(const UnitState& state, const UnitState* yielding) const {
     return static_graph(state.unit).with_occupancy(occupied_[occupancy_group(state.unit.layer)], state.unit,
                                                   yielding ? &yielding->unit : nullptr);
+}
+
+bool Squad::occupied_cell(Layer layer, Cell cell) const noexcept {
+    const auto& bits = occupied_[occupancy_group(layer)];
+    return !bits.empty() && (bits[cell >> 6] & (std::uint64_t{1} << (cell & 63)));
 }
 
 void Squad::mark_occupancy(const Unit& unit, bool occupied) {

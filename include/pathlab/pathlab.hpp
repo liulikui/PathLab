@@ -384,6 +384,10 @@ public:
     Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& options = {});
     void command(Point target);
     void command(Point target, const std::vector<std::int32_t>& selected_ids);
+    // Places the anchor at target and translates the rest of the selection with it.
+    // An empty result leaves the squad unchanged. Returns original or copied IDs.
+    std::vector<std::int32_t> place_units(Point target, std::int32_t anchor,
+                                          const std::vector<std::int32_t>& selected_ids, bool duplicate = false);
     void step();
     bool set_unit_footprint(std::int32_t id, int side);
     void set_movement_rule(RtsMovement movement);
@@ -405,6 +409,7 @@ private:
     std::size_t occupancy_group(Layer layer) const noexcept;
     const detail::TerrainGraph& static_graph(const Unit& unit) const;
     detail::TerrainGraph movement_graph(const UnitState& state, const UnitState* yielding = nullptr) const;
+    bool occupied_cell(Layer layer, Cell cell) const noexcept;
     void mark_occupancy(const Unit& unit, bool occupied);
     bool try_push(std::size_t index, const std::vector<Point>& previous);
     bool coordinated_step();

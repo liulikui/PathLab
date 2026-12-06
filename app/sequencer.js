@@ -48,6 +48,7 @@ const operationNames = {
 export function makeSequencer($, onSeek) {
   const labels = $('unit-calls');
   const track = $('sequence-track');
+  const scroll = $('sequence-scroll');
   const canvas = $('sequence-canvas');
   const ctx = canvas.getContext('2d');
   const cursor = $('sequence-cursor');
@@ -220,10 +221,12 @@ export function makeSequencer($, onSeek) {
   track.onlostpointercapture = () => { pointer = undefined; };
   track.addEventListener('wheel', event => {
     flushData();
+    const pan = event.shiftKey || event.deltaX;
+    if (!pan && !event.ctrlKey && scroll.scrollHeight > scroll.clientHeight) return;
     if (end === first) return;
     event.preventDefault();
     const pixels = (event.deltaX || event.deltaY) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? width : 1);
-    if (event.shiftKey || event.deltaX) {
+    if (pan) {
       start = clamp(start + pixels * span / trackWidth(), first, end - span);
     } else {
       const anchor = anchorAt(event.clientX);

@@ -35,12 +35,12 @@ public:
         RtsOptions options;
         int replay_limit = 100000;
     };
-    RtsSetup read_rts_setup(int width, int height, bool interactive, bool large, bool extended);
+    RtsSetup read_rts_setup(int width, int height, bool interactive, bool large, bool extended, bool live = false);
     static bool change_rts_tile(RtsMap& map, const Squad& squad, Cell id, int bits);
     int read(int min, int max);
     Point read_point(const Grid& grid);
     static void edit_building(RtsMap& map, const Edit& edit);
-    void json_frame(const Squad& squad);
+    void json_frame(const Squad& squad, const std::vector<std::int32_t>& relocated = {});
     void json_performance(const Squad& squad);
 
 private:
@@ -398,7 +398,7 @@ void Demo::edit_building(RtsMap& map, const Edit& edit) {
     map.set_footprint(edit.key, {p, {p.x + 1, p.y}, {p.x, p.y + 1}, {p.x + 1, p.y + 1}});
 }
 
-void Demo::json_frame(const Squad& squad) {
+void Demo::json_frame(const Squad& squad, const std::vector<std::int32_t>& relocated) {
     output_ << "{\"tick\":" << squad.tick() << ",\"units\":";
     json_array(squad.units(), [this](const UnitState& state) {
         const auto& unit = state.unit;
@@ -423,10 +423,14 @@ void Demo::json_frame(const Squad& squad) {
         output_ << ']';
         output_ << '}';
     });
+    if (!relocated.empty()) {
+        output_ << ",\"relocated\":";
+        json_array(relocated, [this](auto id) { output_ << id; });
+    }
     output_ << '}';
 }
 
-Demo::RtsSetup Demo::read_rts_setup(int width, int height, bool interactive, bool large, bool extended) {
+Demo::RtsSetup Demo::read_rts_setup(int width, int height, bool interactive, bool large, bool extended, bool live) {
     if (interactive && ((width & (width - 1)) || (height & (height - 1)))) {
         throw std::invalid_argument("RTS dimensions must be powers of two");
     }
@@ -454,7 +458,7 @@ Demo::RtsSetup Demo::read_rts_setup(int width, int height, bool interactive, boo
     }
     int count = read(0, grid.size());
     for (int i = 0; i < count; ++i) edit_building(map, {0, read(0, grid.size() - 1), true});
-    count = read(1, 16);
+    count = read(1, live ? grid.size() : 16);
     for (int i = 0; i < count; ++i) {
         const auto position = read_point(grid);
         const auto layer = static_cast<Layer>(read(0, 1));
@@ -612,6 +616,20 @@ void pathlab_demo(std::istream& input, std::ostream& output) {
     Demo(input, output).run();
 }
 
+std::vector<std::int32_t> read_rts_unit_ids(std::istream& input, int units) {
+    int count;
+    if (!(input >> count) || count < 1 || count > units) throw std::invalid_argument("Invalid RTS unit count");
+    std::vector<std::int32_t> ids;
+    for (int i = 0; i < count; ++i) {
+        std::int32_t id;
+        if (!(input >> id) || id < 1 || id > units) throw std::invalid_argument("Invalid RTS unit ID");
+        ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
 struct RtsSession::State {
     explicit State(Demo::RtsSetup setup)
         : map(std::move(setup.map)), squad(*map, std::move(setup.units), setup.options) {}
@@ -635,7 +653,7 @@ struct RtsSession::State {
 RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     Demo io(input, output);
     const auto width = io.read(1, 4096), height = io.read(1, 4096);
-    auto setup = io.read_rts_setup(width, height, true, true, true);
+    auto setup = io.read_rts_setup(width, height, true, true, true, true);
     input >> std::ws;
     if (input.peek() != std::char_traits<char>::eof()) {
         setup.options.movement = static_cast<RtsMovement>(io.read(0, static_cast<int>(RtsMovement::reservation)));
@@ -668,26 +686,37 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     const auto& grid = map->grid();
     const int steps = io.read(0, 4), count = io.read(0, 20000);
     const auto revision = map->revision();
-    struct Action { int type, id, value; };
+    struct Action { int type, id, value; std::vector<std::int32_t> units; };
     std::vector<Action> actions;
     for (int i = 0; i < count; ++i) {
-        const auto type = io.read(0, 5);
-        const auto id = type == 0 ? grid.id(io.read_point(grid)) :
+        const auto type = io.read(0, 7);
+        if (type == 6 && lockstep) throw std::invalid_argument("Cannot duplicate units in a room");
+        if (type == 0 || type == 6 || type == 7) {
+            const auto target = grid.id(io.read_point(grid));
+            const auto unit_count = static_cast<int>(squad.units().size());
+            const auto anchor = type == 0 ? 0 : io.read(1, unit_count);
+            actions.push_back({type, target, anchor, read_rts_unit_ids(input, unit_count)});
+            continue;
+        }
+        const auto id =
             type == 3 ? io.read(1, static_cast<int>(squad.units().size())) : io.read(0, grid.size() - 1);
-        const auto value = type == 0 ? io.read(1, (1 << squad.units().size()) - 1) :
+        const auto value =
             type == 1 ? io.read(0, 1) : type == 4 ? io.read(0, static_cast<int>(RtsMovement::reservation)) :
             type == 5 ? io.read(0, 5) : type == 2 ? io.read(0, 15) : io.read(1, 7);
-        actions.push_back({type, id, value});
+        actions.push_back({type, id, value, {}});
     }
     std::vector<std::size_t> rejected;
+    std::vector<std::int32_t> copies;
+    std::vector<std::int32_t> relocated;
     for (std::size_t i = 0; i < actions.size(); ++i) {
-        const auto [type, id, value] = actions[i];
+        const auto& [type, id, value, units] = actions[i];
         if (type == 0) {
-            std::vector<std::int32_t> selected;
-            for (const auto& state : squad.units()) {
-                if (value & (1 << (state.unit.id - 1))) selected.push_back(state.unit.id);
-            }
-            squad.command(grid.point(id), selected);
+            squad.command(grid.point(id), units);
+        } else if (type == 6 || type == 7) {
+            const auto placed = squad.place_units(grid.point(id), value, units, type == 6);
+            if (placed.empty()) rejected.push_back(i);
+            auto& changed = type == 6 ? copies : relocated;
+            changed.insert(changed.end(), placed.begin(), placed.end());
         } else if (type == 1) {
             const auto p = grid.point(id);
             if (value && (p.x + 1 >= grid.width() || p.y + 1 >= grid.height() ||
@@ -711,13 +740,13 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     if (map->revision() != revision) squad.prepare_navigation();
     if (actions.size() > rejected.size()) idle = 0;
     output << "{\"frames\":[";
-    io.json_frame(squad);
+    io.json_frame(squad, relocated);
+    std::vector<Cell> before(squad.units().size());
     for (int i = 0; i < steps && (lockstep || state_->active()); ++i) {
-        std::array<Cell, 16> before{};
-        for (const auto& state : squad.units()) before[state.unit.id - 1] = grid.id(state.unit.position);
+        for (std::size_t unit = 0; unit < before.size(); ++unit) before[unit] = grid.id(squad.units()[unit].unit.position);
         squad.step();
-        const auto moved = std::any_of(squad.units().begin(), squad.units().end(), [&](const auto& state) {
-            return before[state.unit.id - 1] != grid.id(state.unit.position);
+        const auto moved = !std::equal(before.begin(), before.end(), squad.units().begin(), [&](Cell cell, const auto& state) {
+            return cell == grid.id(state.unit.position);
         });
         idle = moved || squad.has_pending_work() ? 0 : std::min(16u, idle + 1);
         output << ',';
@@ -725,6 +754,8 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     }
     output << "],\"active\":" << (state_->active() ? "true" : "false") << ",\"rejected\":[";
     for (std::size_t i = 0; i < rejected.size(); ++i) output << (i ? "," : "") << rejected[i];
+    output << "],\"copies\":[";
+    for (std::size_t i = 0; i < copies.size(); ++i) output << (i ? "," : "") << copies[i];
     output << "],\"performance\":";
     io.json_performance(squad);
     json_memory(output);

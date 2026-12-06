@@ -2,19 +2,22 @@
 #include "demo.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
-using Action = std::array<int, 5>;
-
 namespace {
-constexpr int version = 11;
+struct Action {
+    int kind = 0, x = 0, y = 0, z = 0, anchor = 0;
+    std::vector<std::int32_t> units;
+};
+
+constexpr int version = 13;
 constexpr int max_players = 4;
 constexpr auto frame_interval = std::chrono::milliseconds(100);
 
@@ -80,14 +83,13 @@ struct LockstepRoom::State {
     }
 
     bool valid_action(const Action& a, std::size_t seat) const {
-        const auto [kind, x, y, z, mask] = a;
+        const auto& [kind, x, y, z, anchor, ids] = a;
         const auto owns = [&](int id) { return (id - 1) % players.size() == seat; };
-        if (kind == 0) {
-            if (x < 0 || x >= width || y < 0 || y >= height || z != 0 || mask < 1 || mask >= (1 << units)) return false;
-            for (int id = 1; id <= units; ++id) if ((mask & (1 << (id - 1))) && !owns(id)) return false;
-            return true;
+        if (kind == 0 || kind == 7) {
+            return x >= 0 && x < width && y >= 0 && y < height && z == 0 &&
+                (kind == 0 || std::binary_search(ids.begin(), ids.end(), anchor)) &&
+                std::all_of(ids.begin(), ids.end(), owns);
         }
-        if (z || mask) return false;
         if (kind == 1) return x >= 0 && x < width * height && (y == 0 || y == 1);
         if (kind == 2) return x >= 0 && x < width * height && y >= 0 && y <= 15;
         if (kind == 3) return x >= 1 && x <= units && owns(x) && y >= 1 && y <= 7;
@@ -177,7 +179,16 @@ SyncReply LockstepRoom::request(std::string_view route, const std::string& body)
         if (!player->submitted) {
             std::vector<Action> actions(count);
             for (auto& action : actions) {
-                for (auto& value : action) if (!(input >> value)) return error(400, "指令格式无效");
+                if (!(input >> action.kind >> action.x >> action.y)) return error(400, "指令格式无效");
+                if (action.kind == 0 || action.kind == 7) {
+                    if (!(input >> action.z)) return error(400, "指令格式无效");
+                    if (action.kind == 7 && !(input >> action.anchor)) return error(400, "拖放单位无效");
+                    try {
+                        action.units = read_rts_unit_ids(input, s.units);
+                    } catch (const std::invalid_argument&) {
+                        return error(400, "单位列表无效");
+                    }
+                }
                 if (!s.valid_action(action, static_cast<std::size_t>(player - s.players.begin()))) {
                     return error(403, "指令越界或单位归属不匹配");
                 }
@@ -198,7 +209,14 @@ SyncReply LockstepRoom::request(std::string_view route, const std::string& body)
                 bool comma = false;
                 for (auto& peer : s.players) {
                     for (const auto& a : peer.actions) {
-                        out << (comma ? "," : "") << '[' << a[0] << ',' << a[1] << ',' << a[2] << ',' << a[3] << ',' << a[4] << ']';
+                        out << (comma ? "," : "") << '[' << a.kind << ',' << a.x << ',' << a.y;
+                        if (a.kind == 0 || a.kind == 7) {
+                            out << ',' << a.z << ",[";
+                            for (std::size_t i = 0; i < a.units.size(); ++i) out << (i ? "," : "") << a.units[i];
+                            out << ']';
+                            if (a.kind == 7) out << ',' << a.anchor;
+                        }
+                        out << ']';
                         comma = true;
                     }
                     peer.submitted = false;

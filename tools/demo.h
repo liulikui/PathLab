@@ -1,9 +1,12 @@
 #pragma once
 
 #include <iosfwd>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 void pathlab_demo(std::istream& input, std::ostream& output);
+std::vector<std::int32_t> read_rts_unit_ids(std::istream& input, int units);
 
 class RtsSession {
 public:

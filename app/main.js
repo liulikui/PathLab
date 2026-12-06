@@ -42,7 +42,6 @@ const baseBrushes = [['wall', '障碍'], ['erase', '擦除'], ['start', '设起�
 const rtsBrushes = [['block-all', '实体墙'], ['wall', '地面阻挡'], ['erase', '擦除'], ['start', '编组起点'],
   ['cliff', '高地'], ['ramp', '坡道'], ['air', '禁飞'], ['building', '建筑开关']];
 const manualBrushes = rtsBrushes.filter(([id]) => id !== 'start');
-const maxUnits = 16;
 const mapNames = { '2d': '峡谷通道', '3d': '分层空间', rts: '高地集结' };
 const worlds = new Map();
 let mode = '2d';
@@ -79,6 +78,7 @@ let marks;
 let markRevisions;
 const emptyMarks = new Uint8Array(0);
 const emptyPath = [];
+const emptyPerformance = [];
 let drawFrame = null;
 const sequencer = makeSequencer($, tick => {
   if (!run?.frames?.length || working) return;
@@ -266,8 +266,9 @@ function refreshControls() {
     refreshControls();
     draw();
   });
-  $('brush-hint').textContent = brush === 'select' ? '左键点选后可修改碰撞体积。拖框多选，右键移动。' :
-    brush === 'place' ? '左键放到绿色预览位置，最多 16 个。按 Esc 或点击「选择单位」退出摆放。' :
+  $('brush-hint').textContent = brush === 'select' ?
+    '从空地拖框多选。拖拽直接摆放，右键寻路。单机可按住 Alt 拖拽复制。' :
+    brush === 'place' ? '左键放到绿色预览位置。按 Esc 或点击「选择单位」退出摆放。' :
     brush === 'remove-unit' ? '左键点击单位占地以移除。' :
     brush === 'building' ? '点击切换 2 × 2 建筑，可在编组行进时操作。' :
     brush === 'block-all' ? '实体墙同时阻挡地面和飞行单位。' :
@@ -477,7 +478,11 @@ function update() {
     timer || rtsPlayback ? '正在回放' : '已暂停';
   else if (mode === 'rts') status = squad?.units.length ? '左键框选，右键移动' :
     $('unit-type').value === 'manual' ? '请选择「添加单位」后点击地图' : '编组起点空间不足';
-  if ($('status').textContent !== status) $('status').textContent = status;
+  const statusNode = $('status');
+  if (statusNode.textContent !== status) {
+    statusNode.textContent = status;
+    statusNode.title = status;
+  }
   const result = done && run.result;
   const stats = result?.stats ?? counters;
   const notes = [];
@@ -559,7 +564,7 @@ function updateUnitControls(squad) {
   }
   const actual = units.find(unit => String(unit.id) === field.value);
   $('collision-side').value = actual?.side ?? collisionSide();
-  sequencer.setData(run?.performance ?? preview?.units ?? units, run?.frames?.at(-1)?.tick ?? 0,
+  sequencer.setData(run?.performance ?? emptyPerformance, run?.frames?.at(-1)?.tick ?? 0,
     run?.frames?.[0]?.tick ?? 0, run?.session);
   sequencer.seek(squad?.tick ?? 0);
 }
@@ -620,8 +625,7 @@ function paintView() {
   let placement;
   if (mode === 'rts' && brush === 'place' && hover) {
     const unit = unitToPlace(hover);
-    placement = { ...unit, valid: squad.units.length < maxUnits &&
-      canPlaceUnit(terrain.grid, terrain.rts, buildings, unit, squad.units) };
+    placement = { ...unit, valid: canPlaceUnit(terrain.grid, terrain.rts, buildings, unit, squad.units) };
   }
   for (const unit of visibleSquad?.units ?? []) {
     if (!selected.has(unit.id)) continue;
@@ -733,7 +737,9 @@ function visualSquad(squad = currentSquad()) {
   const next = run?.frames?.[frame + 1];
   const progress = rtsPlayback.cursor - frame;
   if (progress <= 0 || next?.tick !== squad.tick + 1) return squad;
+  const relocated = next.relocated && new Set(next.relocated);
   return { ...squad, units: squad.units.map((unit, index) => {
+    if (relocated?.has(unit.id)) return unit;
     const p = unit.position, { position: to, path, goal, side, pushedBy } = next.units[index];
     const moving = p.x !== to.x || p.y !== to.y;
     return { ...unit, side, goal, pushedBy, path: moving ? [to, ...path] : path,
@@ -857,8 +863,11 @@ $('navigation-memory').querySelector('details').addEventListener('toggle', () =>
 function appendLivePacket(live, packet) {
   live.memory = packet.memory;
   for (const snapshot of packet.frames) {
-    if (snapshot.tick === live.frames.at(-1)?.tick) live.frames[live.frames.length - 1] = snapshot;
-    else live.frames.push(snapshot);
+    const previous = live.frames.at(-1);
+    if (snapshot.tick === previous?.tick) {
+      if (previous.relocated) snapshot.relocated = [...new Set([...previous.relocated, ...(snapshot.relocated ?? [])])];
+      live.frames[live.frames.length - 1] = snapshot;
+    } else live.frames.push(snapshot);
   }
   live.active = packet.active;
   const overflow = Math.max(0, live.frames.length - rtsHistoryLimit);
@@ -882,9 +891,11 @@ function appendLivePacket(live, packet) {
     const lastMove = scenario.moves.findLastIndex(move => move.tick < first);
     if (lastMove > 0) scenario.moves.splice(0, lastMove);
   }
+  if (!live.profiledUnits?.size) return;
   const first = live.frames[0].tick;
-  live.performance = packet.performance.map(group => {
-    const samples = live.performance.find(row => row.id === group.id)?.samples ?? [];
+  const previousPerformance = new Map(live.performance.map(row => [row.id, row.samples]));
+  live.performance = packet.performance.filter(group => live.profiledUnits.has(group.id)).map(group => {
+    const samples = previousPerformance.get(group.id) ?? [];
     for (const sample of group.samples) {
       const previous = samples.at(-1);
       if (previous?.[0] !== sample[0]) {
@@ -951,16 +962,18 @@ function scenarioAtPlayhead() {
 }
 
 async function issueRts(actions) {
-  if (network && !(lobbyPractice() && actions.every(action => action.type === 0))) {
+  if (network && !(lobbyPractice() && actions.every(action => action.type === 0 || action.type === 7))) {
     queueNetworkActions(actions);
     return;
   }
   if (working || rtsActionInFlight) {
     const move = actions[0];
-    if (actions.length === 1 && move?.type === 0) {
+    if (actions.length === 1 && move?.ids) {
       const entry = { generation, network, move };
       const previous = queuedRtsMoves.at(-1);
-      if (previous?.move.mask === move.mask) queuedRtsMoves[queuedRtsMoves.length - 1] = entry;
+      const lastMove = previous?.move;
+      if (move.type === 0 && lastMove?.type === 0 && lastMove.ids.length === move.ids.length &&
+          lastMove.ids.every((id, i) => id === move.ids[i])) queuedRtsMoves[queuedRtsMoves.length - 1] = entry;
       else queuedRtsMoves.push(entry);
       update();
     }
@@ -1004,13 +1017,25 @@ async function applyRtsActions(actions) {
   try {
     if (live.pending && !await live.pending) return;
     if (run !== live) return;
-    const packet = await stepNativeRts(live.session, 1, actions);
+    const placement = Boolean(actions[0]?.anchor);
+    const packet = await stepNativeRts(live.session, placement ? 0 : 1, actions);
     if (run !== live) return;
     recordActions(live, packet, actions);
     if (!preservePlayback) frame = lastFrame();
     appendLivePacket(live, packet);
     rtsHistory = false;
-    if (packet.rejected.length) failure = '部分修改会与现有单位或地形重叠，已跳过。';
+    if (placement && !packet.rejected.length) {
+      terrain.manualUnits = packet.frames[0].units.map(({ id, position, side, layer }) => ({ id, position, side, layer }));
+      $('unit-type').value = 'manual';
+      if (packet.copies?.length) {
+        selected.clear();
+        for (const id of packet.copies) selected.add(id);
+      }
+      refreshControls();
+      updateUnitSelection(packet.copies?.[0] ?? actions[0].anchor);
+    }
+    if (packet.rejected.length) failure = placement ?
+      '无法放置整组：落点与地形或其他单位重叠，或超出地图。' : '部分修改会与现有单位或地形重叠，已跳过。';
   } catch (error) {
     if (run === live) failure = error.message;
   } finally {
@@ -1040,7 +1065,11 @@ function recordActions(live, packet, actions) {
   const scenario = live.scenario;
   for (const [i, action] of actions.entries()) {
     if (packet.rejected.includes(i)) continue;
-    if (action.type === 0) scenario.moves.push({ tick, target: action.target });
+    if (action.type === 0) {
+      scenario.moves.push({ tick, target: action.target });
+      live.profiledUnits ??= new Set();
+      for (const id of action.ids) live.profiledUnits.add(id);
+    }
     else if (action.type === 1) scenario.edits.push({ tick, id: action.id, enabled: Boolean(action.value) });
     else if (action.type === 2) scenario.changes.push({ tick, id: action.id, value: action.value });
     else if (action.type === 4) scenario.movement = action.value;
@@ -1113,16 +1142,20 @@ async function editBuilding(id, p) {
   await issueRts([{ type: 1, id, value: Number(enabled) }]);
 }
 
-async function moveSelected(target) {
-  if (!selected.size) return;
+async function moveSelected(target, selection = [...selected], anchor = null, duplicate = false) {
+  if (!selection.length) return;
+  if (duplicate && (network || networkConnecting)) {
+    failure = '联机期间编组名单固定，Alt 拖拽复制可在单机使用。';
+    update();
+    return;
+  }
   const startOnMove = network?.host && !network.started && !network.starting && network.players.length >= 2;
-  const mask = [...selected].filter(id => !(network?.started || startOnMove) || ownsNetworkUnit(network, id))
-    .reduce((bits, id) => bits | (1 << (id - 1)), 0);
-  if (!mask) {
+  const ids = selection.filter(id => !(network?.started || startOnMove) || ownsNetworkUnit(network, id)).sort((a, b) => a - b);
+  if (!ids.length || (anchor && !ids.includes(anchor))) {
     $('sync-state').textContent = '请选择本机可控制的单位';
     return;
   }
-  const actions = [{ type: 0, target, mask }];
+  const actions = [{ type: duplicate ? 6 : anchor ? 7 : 0, target, ids, anchor }];
   if (startOnMove) {
     queueNetworkActions(actions);
     await beginNetwork(network);
@@ -1186,7 +1219,7 @@ function endNetwork(message) {
 function queueNetworkActions(actions) {
   const peer = network;
   for (const action of actions) {
-    if (!peer.started && action.type !== 0) {
+    if (!peer.started && action.type !== 0 && action.type !== 7) {
       $('sync-state').textContent = '开始同步后可修改地形和单位设置';
       continue;
     }
@@ -1233,9 +1266,9 @@ async function adoptNetworkStart(peer) {
     throw Error(failure || '本机联机模拟初始化失败');
   }
   peer.hash = run.hash;
-  const ownedMask = scenario.units.reduce((mask, unit) => ownsNetworkUnit(peer, unit.id) ?
-    mask | (1 << (unit.id - 1)) : mask, 0);
-  peer.queue = peer.queue.map(action => ({ ...action, mask: action.mask & ownedMask })).filter(action => action.mask);
+  const owned = new Set(scenario.units.filter(unit => ownsNetworkUnit(peer, unit.id)).map(unit => unit.id));
+  peer.queue = peer.queue.map(action => ({ ...action, ids: action.ids.filter(id => owned.has(id)) }))
+    .filter(action => action.ids.length && (!action.anchor || action.ids.includes(action.anchor)));
   peer.starting = false;
   peer.started = true;
   renderNetworkStatus(peer);
@@ -1274,6 +1307,10 @@ async function pollNetwork(peer) {
         if (packet.frames.at(-1)?.tick !== peer.frame + 1 || !packet.hash) throw Error('本机模拟帧号异常');
         recordActions(run, packet, actions);
         appendLivePacket(run, packet);
+        for (const [i, action] of actions.entries()) {
+          if (action.type !== 7 || !ownsNetworkUnit(peer, action.anchor)) continue;
+          failure = packet.rejected.includes(i) ? '无法放置整组：落点与地形或其他单位重叠，或超出地图。' : '';
+        }
         $('movement-rule').value = String(run.scenario.movement);
         $('avoidance-rule').value = String(run.scenario.avoidance);
         peer.verified = batch.verified;
@@ -1409,6 +1446,8 @@ function updateUnitSelection(preferred) {
 function clearMarquee() {
   marquee = null;
   $('selection-box').hidden = true;
+  $('drag-target').hidden = true;
+  delete canvas.dataset.movingUnits;
 }
 
 function canvasPoint(event) {
@@ -1444,8 +1483,8 @@ function editManualRoster(point, sideChange) {
   if ((sideChange || brush === 'remove-unit') && !hit) return;
   const edited = sideChange ? { ...hit, side: sideChange.side } : hit ? null : unitToPlace(point);
   const other = units.filter(unit => unit !== hit);
-  if (edited && (other.length >= maxUnits || !canPlaceUnit(grid, rts, buildings, edited, other))) {
-    failure = other.length >= maxUnits ? '最多摆放 16 个单位' : '该占地与地形或其他单位冲突，或超出地图';
+  if (edited && !canPlaceUnit(grid, rts, buildings, edited, other)) {
+    failure = '该占地与地形或其他单位冲突，或超出地图';
     update();
     return;
   }
@@ -1538,7 +1577,14 @@ canvas.onpointerdown = event => {
   if (mode === 'rts' && brush === 'select' && event.button === 0) {
     event.preventDefault();
     canvas.focus({ preventScroll: true });
-    marquee = { ...canvasPoint(event), pointer: event.pointerId, extend: event.shiftKey, active: false };
+    const p = canvasPoint(event);
+    const grabbed = !event.shiftKey && visualSquad().units.find(unit => {
+      if (!selected.has(unit.id)) return false;
+      const bounds = renderer.unitBounds(unit);
+      return p.x >= bounds.x && p.x < bounds.x + bounds.width && p.y >= bounds.y && p.y < bounds.y + bounds.height;
+    });
+    marquee = { ...p, pointer: event.pointerId, extend: event.shiftKey, active: false,
+      units: grabbed ? [...selected] : null, anchor: grabbed?.id, duplicate: event.altKey };
     canvas.setPointerCapture(event.pointerId);
     return;
   }
@@ -1561,6 +1607,15 @@ canvas.onpointermove = event => {
   if (marquee?.pointer === event.pointerId) {
     const rect = selectionRect(event);
     if (marquee.active) {
+      if (marquee.units) {
+        const target = $('drag-target');
+        const p = canvasPoint(event);
+        target.textContent = marquee.duplicate || event.altKey ? '复制到此' : '放置到此';
+        target.style.transform = 'translate(' + p.x + 'px, ' + p.y + 'px)';
+        target.hidden = p.x < 0 || p.x >= canvas.clientWidth || p.y < 0 || p.y >= canvas.clientHeight;
+        canvas.dataset.movingUnits = 'true';
+        return;
+      }
       const box = $('selection-box');
       const width = canvas.clientWidth, height = canvas.clientHeight;
       const x = Math.max(0, rect.x), y = Math.max(0, rect.y);
@@ -1590,11 +1645,18 @@ canvas.onpointermove = event => {
 canvas.onpointerup = event => {
   if (marquee?.pointer !== event.pointerId || event.button !== 0) return;
   const rect = selectionRect(event);
-  const { active, extend } = marquee;
+  const { active, extend, units, anchor, duplicate } = marquee;
   clearMarquee();
   if (!active) {
     const p = pointerCell(event);
     if (p) selectUnit(p, extend, event);
+    return;
+  }
+  if (units) {
+    const point = pointerCell(event);
+    const p = canvasPoint(event);
+    if (point && p.x >= 0 && p.x < canvas.clientWidth && p.y >= 0 && p.y < canvas.clientHeight &&
+        terrain.grid.id(point) >= 0) void moveSelected(point, units, anchor, duplicate || event.altKey);
     return;
   }
   if (!extend) selected.clear();
@@ -1693,7 +1755,15 @@ $('place-unit').onclick = () => {
 $('remove-unit').onclick = () => setRosterBrush(brush === 'remove-unit' ? 'select' : 'remove-unit');
 window.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || mode !== 'rts' || $('map-view').hidden ||
-      !['place', 'remove-unit'].includes(brush) || event.target instanceof HTMLSelectElement) return;
+      event.target instanceof HTMLSelectElement) return;
+  if (marquee) {
+    const { pointer } = marquee;
+    clearMarquee();
+    if (canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
+    event.preventDefault();
+    return;
+  }
+  if (!['place', 'remove-unit'].includes(brush)) return;
   event.preventDefault();
   setRosterBrush('select');
 });

@@ -201,6 +201,8 @@ std::string local_addresses() {
     return result + ']';
 }
 
+constexpr std::size_t sync_frame_bytes = 1024 * 1024;
+
 void serve_lan(SOCKET client, const std::shared_ptr<LockstepRoom>& room) {
     const Socket socket{client};
     const DWORD timeout = 2000;
@@ -209,7 +211,7 @@ void serve_lan(SOCKET client, const std::shared_ptr<LockstepRoom>& room) {
     Request request;
     if (!read_request(client, request) || request.method != "POST" || !request.app_header ||
         !request.origin.empty() || request.path.rfind("/sync/", 0) != 0 ||
-        (request.path != "/sync/start" && request.body.size() > 16384)) {
+        (request.path != "/sync/start" && request.body.size() > (request.path == "/sync/frame" ? sync_frame_bytes : 16384))) {
         return respond(client, "403 Forbidden", json, "{\"error\":\"无效的联机请求\"}");
     }
     const auto reply = room->request(std::string_view(request.path).substr(6), request.body);
@@ -229,7 +231,7 @@ SyncReply forward_peer(std::string_view path, const std::string& body) {
     unsigned short port;
     const auto route = path.substr(second + 1);
     in_addr address{};
-    if ((route != "start" && body.size() > 16384) ||
+    if ((route != "start" && body.size() > (route == "frame" ? sync_frame_bytes : 16384)) ||
         InetPtonA(AF_INET, ip.c_str(), &address) != 1 || !read_port(path.substr(first + 1, second - first - 1), port) ||
         (route != "join" && route != "map" && route != "start" && route != "frame" && route != "status" && route != "leave")) {
         return {400, false, "{\"error\":\"请输入有效的 IPv4 地址和端口\"}"};
@@ -259,7 +261,7 @@ SyncReply forward_peer(std::string_view path, const std::string& body) {
     DWORD read;
     while (WinHttpReadData(request.id, buffer, sizeof buffer, &read)) {
         if (!read) return result;
-        if (result.body.size() + read > (result.binary ? max_body : 131072)) break;
+        if (result.body.size() + read > (result.binary || route == "frame" ? max_body : 131072)) break;
         result.body.append(buffer, read);
     }
     return offline;
