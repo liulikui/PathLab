@@ -17,6 +17,7 @@ export function makeRenderer(canvas) {
   let backdropState;
   let project;
   let unproject;
+  const screenCenter = point => project?.({ ...point, x: point.x + .5, y: point.y + .5 });
   let cell;
   let camera = null;
   let currentGrid;
@@ -61,7 +62,7 @@ export function makeRenderer(canvas) {
     return entry.tile;
   }
 
-  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, view, placement, networkOwners }) {
+  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, view, placement, networkOwners, endpointsOverlay, fitOverview }) {
     const { width, height } = canvas.getBoundingClientRect();
     if (!width || !height) return;
     const ratio = Math.min(2, window.devicePixelRatio || 1);
@@ -81,8 +82,8 @@ export function makeRenderer(canvas) {
     const spanX = grid.width + left;
     const spanY = grid.width * b + grid.height * v + top;
     const fit = Math.max(.0001, Math.min((width - 26) / spanX, (height - 26) / spanY, 36));
-    const minScale = view ? Math.max(2, fit) : fit;
-    const local = view && fit < 5;
+    const minScale = view && !fitOverview ? Math.max(2, fit) : fit;
+    const local = view && !fitOverview && fit < 5;
     cell = view ? Math.min(48, Math.max(minScale, view.scale ?? (local ? 12 : fit))) : fit;
     const centerAxis = (value, range, pixels) => {
       const margin = Math.min(range / 2, Math.max(0, (pixels / 2 - 8) / cell));
@@ -115,7 +116,7 @@ export function makeRenderer(canvas) {
       ctx.lineWidth = .75;
       ctx.stroke();
     }
-    const center = p => project({ ...p, x: p.x + .5, y: p.y + .5 });
+    const center = screenCenter;
     function dot(p, color, radius, minRadius = 2) {
       if (!p) return;
       ctx.beginPath();
@@ -359,7 +360,7 @@ export function makeRenderer(canvas) {
     }
     if (placement) drawOccupancy(placement.position, placement.side, placement.valid ? colors.start : colors.goal, true);
     else if (hover && grid.id(hover) >= 0) tile(hover, '#ffffff19', '#c5e3e9');
-    if (!squad) {
+    if (!squad && !endpointsOverlay) {
       dot(start, colors.start, cell * .33);
       dot(goal, colors.goal, cell * .34);
       dot(goal, '#192b32', cell * .11);
@@ -374,6 +375,7 @@ export function makeRenderer(canvas) {
 
   return {
     draw,
+    screenCenter,
     pick(x, y, z) { return unproject?.(x, y, z); },
     unitBounds(unit) {
       const low = Math.floor((unit.side - 1) / 2);

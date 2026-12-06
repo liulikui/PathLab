@@ -1,5 +1,5 @@
 import { searchNative, simulateAvoidanceNative, startNativeRts, stepNativeRts, closeNativeRts } from './native.js';
-import { makeTerrain, resizeTerrain, randomTerrain } from './terrain.js';
+import { makeTerrain, minMapSide, resizeTerrain, randomTerrain } from './terrain.js';
 import { MapGrid, TileMap } from './map-model.js';
 import { makeMinimap } from './minimap.js';
 import { colors, makeRenderer } from './render.js';
@@ -14,7 +14,8 @@ const canvas = $('map');
 const renderer = makeRenderer(canvas);
 const miniCanvas = $('minimap');
 const minimap = makeMinimap(miniCanvas);
-const minMapSide = 128;
+const startMarker = $('start-marker');
+const goalMarker = $('goal-marker');
 for (const id of ['map-width', 'map-height', 'rts-width', 'rts-height']) {
   for (let size = minMapSide; size <= 4096; size *= 2) $(id).add(new Option(size, size));
 }
@@ -42,11 +43,7 @@ const rtsBrushes = [['block-all', '实体墙'], ['wall', '地面阻挡'], ['eras
   ['cliff', '高地'], ['ramp', '坡道'], ['air', '禁飞'], ['building', '建筑开关']];
 const manualBrushes = rtsBrushes.filter(([id]) => id !== 'start');
 const maxUnits = 16;
-const modes = {
-  '2d': ['编辑地图，观察搜索如何在网格中展开。', '峡谷通道'],
-  '3d': ['在活动高度层编辑体素，观察跨层搜索与路径。', '分层空间'],
-  rts: ['观察地面与飞行单位如何穿越不同地形并完成编组移动。', '高地集结'],
-};
+const mapNames = { '2d': '峡谷通道', '3d': '分层空间', rts: '高地集结' };
 const worlds = new Map();
 let mode = '2d';
 let terrain;
@@ -164,15 +161,51 @@ function buttons(container, options, active, select) {
   }));
 }
 
+function makeSideTabs(sidebar, initial) {
+  const tabs = [...document.querySelectorAll('.' + sidebar + ' [role="tab"]')];
+  let selected = $(initial);
+  function activate(tab) {
+    selected = tab;
+    for (const item of tabs) {
+      const active = item === selected;
+      item.setAttribute('aria-selected', String(active));
+      item.tabIndex = active ? 0 : -1;
+      $(item.getAttribute('aria-controls')).hidden = !active;
+    }
+    draw();
+  }
+  for (const tab of tabs) {
+    tab.onclick = () => activate(tab);
+    tab.onkeydown = event => {
+      const visible = tabs.filter(item => !item.hidden);
+      const index = visible.indexOf(tab);
+      const offsets = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -1, ArrowDown: 1 };
+      const next = event.key === 'Home' ? visible[0] : event.key === 'End' ? visible.at(-1) :
+        visible[(index + offsets[event.key] + visible.length) % visible.length];
+      if (!next) return;
+      event.preventDefault();
+      activate(next);
+      next.focus();
+    };
+  }
+  return () => activate(selected.hidden ? tabs.find(tab => !tab.hidden) : selected);
+}
+
+const refreshSettingsTab = makeSideTabs('sidebar.controls', 'tab-terrain');
+const refreshReadoutTab = makeSideTabs('sidebar.readout', 'tab-overview');
+const narrowWorkspace = matchMedia('(max-width: 900px)');
+const updatePerformanceLayout = () => { $('unit-performance').open = !narrowWorkspace.matches; };
+updatePerformanceLayout();
+narrowWorkspace.addEventListener('change', updatePerformanceLayout);
+
 function refreshControls() {
   const rts = mode === 'rts';
   const manual = rts && $('unit-type').value === 'manual';
   const { grid, example } = avoidanceView ?? terrain;
   document.querySelectorAll('[data-mode]').forEach(button =>
     button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
-  $('description').textContent = modes[mode][0];
   $('map-name').textContent = avoidanceView ? '空地图 · ' + movementRules[avoidanceView.rule] :
-    example ? modes[mode][1] : '自定义地图';
+    example ? mapNames[mode] : '自定义地图';
   $('dimensions').textContent = [grid.width, grid.height, ...(grid.depth > 1 ? [grid.depth] : [])].join(' × ');
   $('layer-tools').hidden = grid.depth === 1;
   $('rts-tools').hidden = !rts;
@@ -206,6 +239,14 @@ function refreshControls() {
   $('mapf-settings').hidden = mode !== '2d';
   $('close-avoidance-demo').hidden = !avoidanceView;
   for (const id of ['terrain-tools', 'collision-tools', 'map-tools']) $(id).hidden = Boolean(avoidanceView);
+  for (const id of ['tab-map-settings', 'tab-terrain', 'tab-units']) $(id).hidden = Boolean(avoidanceView);
+  $('tab-units').textContent = rts ? '单位操作' : '碰撞体积';
+  $('tab-structure').hidden = !hasStructures;
+  $('tab-avoidance').hidden = mode === '3d';
+  $('tab-overview').hidden = mode === '3d';
+  $('tab-sync').hidden = !rts;
+  refreshSettingsTab();
+  refreshReadoutTab();
   const selectAlgorithm = id => {
     algorithm = id;
     if (mode === '2d') gridAlgorithm = id;
@@ -539,6 +580,21 @@ function draw() {
   });
 }
 
+function positionEndpoint(marker, point, preferBelow) {
+  const position = point && renderer.screenCenter(point);
+  if (!position) {
+    marker.hidden = true;
+    return;
+  }
+  const [x, y] = position;
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  marker.hidden = x < 0 || x >= width || y < 0 || y >= height;
+  if (marker.hidden) return;
+  marker.style.transform = 'translate(' + x + 'px,' + y + 'px)';
+  marker.style.setProperty('--label-shift', Math.min(width - 22, Math.max(22, x)) - x + 'px');
+  marker.dataset.labelBelow = String(y < 30 || (preferBelow && y <= height - 30));
+}
+
 function paintView() {
   if ($('map-view').hidden) return;
   const result = run?.result;
@@ -560,6 +616,7 @@ function paintView() {
   const squad = currentSquad();
   const visibleSquad = visualSquad(avoidanceView ? run?.frames?.[frame] : squad);
   const goal = replayView?.goal ?? display.goal;
+  const endpointsOverlay = mode === '2d' && !avoidanceView;
   let placement;
   if (mode === 'rts' && brush === 'place' && hover) {
     const unit = unitToPlace(hover);
@@ -582,9 +639,12 @@ function paintView() {
     sectorSize: !avoidanceView && hierarchical() && settings().show ? settings().sector : 0,
     flow: result?.field?.next,
     path: result?.path && frame === run.events?.length ? result.path : emptyPath,
-    squad: visibleSquad, placement,
+    squad: visibleSquad, placement, endpointsOverlay,
+    fitOverview: endpointsOverlay && display.grid.width === minMapSide && display.grid.height === minMapSide,
     networkOwners: network?.started ? { players: network.players, local: network.id } : null,
   });
+  positionEndpoint(startMarker, endpointsOverlay ? display.start : null, false);
+  positionEndpoint(goalMarker, endpointsOverlay ? goal : null, true);
   if (mode !== '3d') minimap.draw(display.grid, renderer.bounds(), display.start, goal, visibleSquad, display.rts, buildings);
   const coordinates = hover ? ['X ' + hover.x, 'Y ' + hover.y, ...(mode === '3d' ? ['Z ' + hover.z] : [])].join('  ') : '—';
   if ($('coordinates').textContent !== coordinates) $('coordinates').textContent = coordinates;
@@ -773,6 +833,7 @@ const byteFormat = bytes => bytes < 1024 ? bytes + ' B' :
 function updateNavigationMemory(rows) {
   const panel = $('navigation-memory');
   panel.hidden = !rows;
+  $('memory-empty').hidden = !panel.hidden;
   if (!rows) return;
   const total = (mode === 'rts' ? '当前采样 ' : '最近查询快照 ') +
     byteFormat(rows.reduce((sum, row) => sum + row[0], 0));

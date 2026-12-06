@@ -1,34 +1,41 @@
 import { MapGrid, TileMap } from './map-model.js';
 
+export const minMapSide = 128;
+
 export function makeTerrain(mode, example) {
   const voxel = mode === '3d';
-  const grid = new MapGrid(voxel ? 16 : 32, voxel ? 11 : 32, voxel ? 4 : 1);
-  const start = voxel ? { x: 2, y: 8, z: 0 } : { x: 4, y: 23, z: 0 };
-  const goal = voxel ? { x: 13, y: 2, z: 3 } : { x: 27, y: 7, z: 0 };
+  const grid2d = mode === '2d';
+  const side = grid2d ? minMapSide : 32;
+  const grid = new MapGrid(voxel ? 16 : side, voxel ? 11 : side, voxel ? 4 : 1);
+  const start = voxel ? { x: 2, y: 8, z: 0 } : grid2d ? { x: 14, y: 101, z: 0 } : { x: 4, y: 23, z: 0 };
+  const goal = voxel ? { x: 13, y: 2, z: 3 } : grid2d ? { x: 114, y: 23, z: 0 } : { x: 27, y: 7, z: 0 };
   const rts = mode === 'rts' ? new TileMap(grid) : null;
   const buildings = new Set();
   if (example) {
     for (let id = 0; id < grid.size; id++) {
       const p = grid.point(id);
-      const { x, z } = p;
-      const y = voxel ? p.y : Math.floor(p.y * 20 / grid.height);
+      const { x, y, z } = p;
       if (voxel) {
         if ((x === 7 || x === 8) && !(z === 2 && y >= 4 && y <= 7) ||
             (z === 1 && x >= 2 && x <= 5 && y >= 3 && y <= 6) ||
             (z === 3 && x >= 11 && y >= 6 && y <= 8)) grid.setBlocked(p);
       } else if (rts) {
-        if (x >= 17 && y <= 11) rts.setTile(p, { height: 1, ramp: y >= 10 && x >= 23 && x <= 28 });
-        if (x >= 9 && x <= 12 && y >= 4 && y <= 12 || x >= 7 && x <= 10 && y >= 17 ||
-            x >= 16 && x <= 19 && y >= 15) rts.setTile(p, { ground: true, air: true });
-        if (x >= 20 && x <= 23 && y >= 5 && y <= 8) rts.setTile(p, { air: true });
-        if (x === 24 && p.y === 21) {
+        const row = Math.floor(y * 20 / grid.height);
+        if (x >= 17 && row <= 11) rts.setTile(p, { height: 1, ramp: row >= 10 && x >= 23 && x <= 28 });
+        if (x >= 9 && x <= 12 && row >= 4 && row <= 12 || x >= 7 && x <= 10 && row >= 17 ||
+            x >= 16 && x <= 19 && row >= 15) rts.setTile(p, { ground: true, air: true });
+        if (x >= 20 && x <= 23 && row >= 5 && row <= 8) rts.setTile(p, { air: true });
+        if (x === 24 && y === 21) {
           buildings.add(id);
         }
-      } else if (x === 0 || y === 0 || x === 31 || y === 19 ||
-          (x >= 11 && x <= 13 && y >= 4 && y <= 13) ||
-          (x >= 20 && x <= 24 && y <= 10) || (x >= 21 && x <= 23 && y === 11) ||
-          (x >= 8 && x <= 13 && y >= 17) || (x >= 18 && x <= 22 && y >= 18) ||
-          (x >= 27 && y >= 14) || (x <= 2 && y <= 2)) grid.setBlocked(p);
+      } else if (x < 2 || y < 2 || x >= grid.width - 2 || y >= grid.height - 2 ||
+          (x >= 38 && x <= 45 && y <= 81) ||
+          (x >= 72 && x <= 83 && y >= 43) ||
+          (x >= 99 && x <= 106 && y <= 62) ||
+          (x >= 51 && x <= 65 && y >= 111) ||
+          (x >= 12 && x <= 23 && y >= 37 && y <= 49) ||
+          (x >= 20 && x <= 30 && y >= 66 && y <= 77) ||
+          (x >= 112 && x <= 119 && y >= 90 && y <= 106)) grid.setBlocked(p);
     }
   }
   return { grid, start, goal, rts, buildings };

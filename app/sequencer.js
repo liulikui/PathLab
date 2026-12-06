@@ -1,5 +1,5 @@
-const rowHeight = 30;
-const rulerHeight = 30;
+const rowHeight = 19;
+const rulerHeight = 23;
 const inset = 12;
 const livePaintInterval = 80;
 
@@ -100,10 +100,10 @@ export function makeSequencer($, onSeek) {
     for (let t = Math.ceil(start / spacing) * spacing; t <= Math.min(end, start + span); t += spacing) {
       const x = xAt(t);
       ctx.fillStyle = '#344750';
-      ctx.fillRect(Math.round(x), 21, 1, height - 21);
+      ctx.fillRect(Math.round(x), rulerHeight - 4, 1, height - rulerHeight + 4);
       ctx.fillStyle = '#9bafb9';
       ctx.textAlign = t === 0 ? 'left' : x > width - 40 ? 'right' : 'center';
-      ctx.fillText(String(t), x, 16);
+      ctx.fillText(String(t), x, 14);
     }
     for (const [i, group] of data.entries()) {
       const samples = group.samples ?? [];
