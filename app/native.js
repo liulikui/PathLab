@@ -12,15 +12,17 @@ async function request(body, path = '/api/native', keepalive = false) {
   return result;
 }
 
-export function searchNative({ grid, start, goal }, algorithm, settings) {
-  if ((algorithm === 'ch' || algorithm === 'subgoal') && grid.size > 262144) {
+export const spaceIds = ['auto', 'hpa', 'mma', 'haa'];
+const hierarchyFields = s => [s.sector, s.portals, s.wide, s.stride, s.representative, s.crossing, s.budget];
+
+export function searchNative({ grid, start, goal }, algorithm, settings, space = 'auto') {
+  if (space === 'auto' && (algorithm === 'ch' || algorithm === 'subgoal') && grid.size > 262144) {
     return Promise.reject(Error('当前预计算实验支持最多 262,144 格，请缩小地图'));
   }
   const id = algorithmIds.indexOf(algorithm);
   if (grid.depth === 1) {
-    const header = [5, grid.width, grid.height, id, ...xyz(start), ...xyz(goal),
-      settings.sector, settings.portals, settings.wide, settings.stride, settings.representative, settings.crossing,
-      id >= 4 ? settings.budget : 0, settings.trace, settings.side].join(' ');
+    const header = [10, grid.width, grid.height, id, ...xyz(start), ...xyz(goal),
+      ...hierarchyFields(settings), settings.trace, settings.side, spaceIds.indexOf(space)].join(' ');
     return request(new Blob([header, ' ', grid.blocked], { type: 'application/octet-stream' }));
   }
   const blocked = [...grid.obstacles()];
@@ -28,18 +30,18 @@ export function searchNative({ grid, start, goal }, algorithm, settings) {
     ...xyz(start), ...xyz(goal), blocked.length, ...blocked]);
 }
 
-export function simulateAvoidanceNative(grid, movement, agents) {
+export function simulateAvoidanceNative(grid, movement, agents, algorithm, settings, space) {
   return request([9, grid.width, grid.height, movement, agents.length,
-    ...agents.flatMap(([x, y, gx, gy, side]) => [x, y, 0, gx, gy, 0, side])]);
+    ...agents.flatMap(([x, y, gx, gy, side]) => [x, y, 0, gx, gy, 0, side]),
+    rtsAlgorithmIds.indexOf(algorithm), ...hierarchyFields(settings), spaceIds.indexOf(space)]);
 }
 
-export function encodeRtsScenario({ grid, goal, rts, buildings, units, algorithm, movement, avoidance = 0, settings }) {
+export function encodeRtsScenario({ grid, goal, rts, buildings, units, algorithm, movement, avoidance = 0, settings, space = 'auto' }) {
   const header = [grid.width, grid.height, ...xyz(goal)].join(' ');
   const tail = [
     buildings.length, ...buildings, units.length,
     ...units.flatMap(unit => [...xyz(unit.position), Number(unit.layer === 'air'), unit.side]),
-    rtsAlgorithmIds.indexOf(algorithm), settings.sector, settings.portals, settings.wide, settings.stride,
-    settings.representative, settings.crossing, settings.budget, settings.trace, movement, avoidance,
+    rtsAlgorithmIds.indexOf(algorithm), ...hierarchyFields(settings), settings.trace, movement, avoidance, spaceIds.indexOf(space),
   ].join(' ');
   return new Blob([header, ' ', rts.flags, ' ', tail], { type: 'application/octet-stream' });
 }

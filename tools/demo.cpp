@@ -1,5 +1,6 @@
 #include "demo.h"
 #include "pathlab/pathlab.hpp"
+#include "../src/navigation_query.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -48,12 +49,12 @@ private:
     void json_point(Point point);
     template<class Range, class Write> void json_array(const Range& values, Write write);
     void grid_demo(int width, int height);
-    void grid_2d_demo(int width, int height, bool binary, bool clearance);
+    void grid_2d_demo(int width, int height, bool binary, bool clearance, bool composed);
     void read_grid_bitmap(Grid& grid, bool binary);
     void multi_agent_demo(int width, int height);
     void avoidance_demo(int width, int height);
     void grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
-                     int budget, std::size_t trace_limit, int side = 1);
+                     int budget, std::size_t trace_limit, int side = 1, RtsSpace space = RtsSpace::automatic);
     void rts_demo(int width, int height, bool interactive, bool large = false, bool extended = false);
 };
 
@@ -93,7 +94,7 @@ void Demo::grid_demo(int width, int height) {
     grid_search(grid, algorithm, start, goal, HierarchyOptions{8}, 0, 25000);
 }
 
-void Demo::grid_2d_demo(int width, int height, bool binary, bool clearance) {
+void Demo::grid_2d_demo(int width, int height, bool binary, bool clearance, bool composed) {
     if ((width & (width - 1)) || (height & (height - 1))) {
         throw std::invalid_argument("2D dimensions must be powers of two");
     }
@@ -105,7 +106,12 @@ void Demo::grid_2d_demo(int width, int height, bool binary, bool clearance) {
     const int budget = read(0, 67108864);
     const int trace = read(0, 100000);
     const int side = clearance ? read(1, 7) : 1;
+    const auto space = composed ? static_cast<RtsSpace>(read(0, 3)) : RtsSpace::automatic;
     read_grid_bitmap(grid, binary);
+    if (space != RtsSpace::automatic) {
+        grid_search(grid, algorithm, start, goal, settings, budget, trace, side, space);
+        return;
+    }
     if (algorithm == 13) grid_search(grid, algorithm, start, goal, settings, budget, trace, side);
     else if (side > 1) grid_search(grid.with_footprint(side), algorithm, start, goal, settings, budget, trace);
     else grid_search(grid, algorithm, start, goal, settings, budget, trace);
@@ -137,7 +143,7 @@ void Demo::read_grid_bitmap(Grid& grid, bool binary) {
 }
 
 void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal, const HierarchyOptions& settings,
-                       int budget, std::size_t trace_limit, int side) {
+                       int budget, std::size_t trace_limit, int side, RtsSpace space) {
     using Clock = std::chrono::steady_clock;
     auto elapsed = [](Clock::time_point from) {
         return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
@@ -160,7 +166,12 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
     std::optional<ContinuousRoute> angular;
     const auto build_begin = Clock::now();
     double build_ms = 0;
-    if (algorithm == 4 || algorithm == 5) {
+    std::optional<Grid> clearance;
+    if (space != RtsSpace::automatic) {
+        clearance.emplace(side > 1 ? grid.with_footprint(side) : grid);
+        index.emplace(*clearance, space == RtsSpace::mma ? Abstraction::mma : Abstraction::hpa, settings);
+        if (space == RtsSpace::haa) annotated.emplace(grid, std::vector<int>{side}, settings);
+    } else if (algorithm == 4 || algorithm == 5) {
         index.emplace(grid, algorithm == 4 ? Abstraction::hpa : Abstraction::mma, settings);
     } else if (algorithm == 7) jump_index.emplace(grid);
     else if (algorithm == 10) {
@@ -175,7 +186,43 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
     const auto cap = static_cast<std::uint64_t>(budget);
     const SearchOptions options{static_cast<Algorithm>(algorithm >= 6 ? algorithm - 2 : algorithm), cap, trace, scan_trace};
     SearchResult result;
-    if (index) result = index->find(start, goal, cap, trace);
+    if (clearance) {
+        const auto plan = annotated ? annotated->plan(start, goal, side, cap, trace) : index->plan(start, goal, cap, trace);
+        result.status = plan.status;
+        result.stats = plan.stats;
+        if (plan.status == SearchStatus::found) {
+            result.path.push_back(start);
+            result.cost = 0;
+            auto from = start;
+            const int span = settings.sector_size;
+            for (const auto to : plan.waypoints) {
+                SearchResult part;
+                if (from.x / span == to.x / span && from.y / span == to.y / span) {
+                    const Point origin{from.x / span * span, from.y / span * span};
+                    Grid crop(std::min(span, grid.width() - origin.x), std::min(span, grid.height() - origin.y));
+                    for (int y = 0; y < crop.height(); ++y) for (int x = 0; x < crop.width(); ++x) {
+                        if (!clearance->open(grid.id({origin.x + x, origin.y + y}))) crop.set_blocked({x, y});
+                    }
+                    try {
+                        part = detail::refine_sector(crop, {from.x - origin.x, from.y - origin.y},
+                            {to.x - origin.x, to.y - origin.y}, static_cast<RtsAlgorithm>(algorithm < 6 ? algorithm : algorithm + 1),
+                            {Algorithm::astar, 4096});
+                        for (auto& point : part.path) { point.x += origin.x; point.y += origin.y; }
+                    } catch (const std::length_error&) {
+                        // Dense local indexes use the hierarchy's bounded refinement.
+                    }
+                }
+                if (part.status != SearchStatus::found) part = index->refine(from, to);
+                if (part.status != SearchStatus::found) { result = {}; break; }
+                result.path.insert(result.path.end(), part.path.begin() + 1, part.path.end());
+                result.cost += part.cost;
+                result.stats.expanded += part.stats.expanded;
+                from = to;
+            }
+            result.stats.refined = result.path.size();
+            if (trace) for (const auto point : result.path) trace({EventType::refine, grid.id(point)});
+        }
+    } else if (index) result = index->find(start, goal, cap, trace);
     else if (jump_index) result = jump_index->find(start, goal, options);
     else if (cpd) result = cpd->find(start, goal, options);
     else if (contraction) result = contraction->find(start, goal, options);
@@ -228,8 +275,8 @@ void Demo::grid_search(const Grid& grid, int algorithm, Point start, Point goal,
             << ",\"length\":";
     if (angular && angular->status == SearchStatus::found) output_ << angular->length;
     else output_ << "null";
-    output_ << ",\"nodes\":" << (index ? index->node_count() : annotated ? annotated->node_count() : mesh ? mesh->polygon_count() : 0)
-            << ",\"edges\":" << (index ? index->edge_count() : annotated ? annotated->edge_count() : 0)
+    output_ << ",\"nodes\":" << (annotated ? annotated->node_count() : index ? index->node_count() : mesh ? mesh->polygon_count() : 0)
+            << ",\"edges\":" << (annotated ? annotated->edge_count() : index ? index->edge_count() : 0)
             << ",\"stats\":{\"expanded\":" << result.stats.expanded << ",\"scanned\":" << result.stats.scanned
             << ",\"jumps\":" << result.stats.jumps << ",\"abstract\":" << result.stats.abstract_expanded
             << ",\"refined\":" << result.stats.refined << "},\"path\":";
@@ -291,6 +338,14 @@ void Demo::avoidance_demo(int width, int height) {
         const auto start = read_point(grid);
         goals.push_back(read_point(grid));
         units.push_back({i + 1, start, Layer::ground, 0, read(1, 7)});
+    }
+    input_ >> std::ws;
+    if (input_.peek() != std::char_traits<char>::eof()) {
+        options.algorithm = static_cast<RtsAlgorithm>(read(0, static_cast<int>(RtsAlgorithm::polyanya)));
+        options.hierarchy = {read(4, 64), static_cast<HpaPortals>(read(0, 2)), read(2, 64), read(2, 64),
+                             static_cast<MmaRepresentative>(read(0, 1)), static_cast<MmaCrossing>(read(0, 1))};
+        options.max_expanded = read(0, 67108864);
+        options.space = static_cast<RtsSpace>(read(0, 3));
     }
     const auto began = std::chrono::steady_clock::now();
     Squad squad(map, units, options);
@@ -541,14 +596,14 @@ void Demo::json_performance(const Squad& squad) {
 }
 
 void Demo::run() {
-    const auto mode = read(0, 9);
+    const auto mode = read(0, 10);
     const int limit = mode == 9 ? 128 : mode == 1 || mode == 4 || mode == 0 ? 64 : 4096;
     const auto width = read(1, limit), height = read(1, limit);
     if (mode == 9) avoidance_demo(width, height);
     else if (mode == 8) multi_agent_demo(width, height);
     else if (mode == 0) grid_demo(width, height);
-    else if (mode == 1 || mode == 4 || mode >= 6) rts_demo(width, height, mode != 1, mode >= 6, mode == 7);
-    else grid_2d_demo(width, height, mode >= 3, mode == 5);
+    else if (mode == 1 || mode == 4 || mode == 6 || mode == 7) rts_demo(width, height, mode != 1, mode >= 6, mode == 7);
+    else grid_2d_demo(width, height, mode >= 3, mode == 5 || mode == 10, mode == 10);
 }
 
 } // namespace
@@ -588,6 +643,10 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     input >> std::ws;
     if (input.peek() != std::char_traits<char>::eof()) {
         setup.options.avoidance = static_cast<RtsAvoidance>(io.read(0, 5));
+    }
+    input >> std::ws;
+    if (input.peek() != std::char_traits<char>::eof()) {
+        setup.options.space = static_cast<RtsSpace>(io.read(0, 3));
     }
     state_ = std::make_unique<State>(std::move(setup));
     output << "{\"frames\":[";

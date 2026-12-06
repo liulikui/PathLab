@@ -244,6 +244,7 @@ struct HierarchyOptions {
 struct HierarchyPlan {
     SearchStatus status = SearchStatus::unreachable;
     std::vector<Point> waypoints;
+    SearchStats stats;
 };
 
 class Hierarchy {
@@ -261,7 +262,8 @@ public:
     std::size_t edge_count() const noexcept;
     SearchResult find(Point start, Point goal, std::uint64_t max_abstract_expansions = 0,
                       const std::function<void(const Event&)>& on_event = {}) const;
-    HierarchyPlan plan(Point start, Point goal, std::uint64_t budget = 0) const;
+    HierarchyPlan plan(Point start, Point goal, std::uint64_t budget = 0,
+                       const std::function<void(const Event&)>& on_event = {}) const;
     HierarchyPlan plan_avoiding(Point start, Point goal, std::uint64_t budget,
                                const std::function<bool(Point, Point)>& crossing_allowed) const;
     SearchResult refine(Point from, Point to) const;
@@ -287,7 +289,8 @@ public:
     std::size_t node_count() const noexcept;
     std::size_t edge_count() const noexcept;
     SearchResult find(Point start, Point goal, int footprint, const SearchOptions& options = {}) const;
-    HierarchyPlan plan(Point start, Point goal, int footprint, std::uint64_t budget = 0) const;
+    HierarchyPlan plan(Point start, Point goal, int footprint, std::uint64_t budget = 0,
+                       const std::function<void(const Event&)>& on_event = {}) const;
 private:
     struct Implementation;
     std::unique_ptr<Implementation> impl_;
@@ -304,6 +307,7 @@ enum class RtsAlgorithm {
 };
 enum class RtsMovement { avoid, sc2_push, pibt, lacam, reservation };
 enum class RtsAvoidance { adaptive, wait, reserve, local, abstract, cooperative };
+enum class RtsSpace { automatic, hpa, mma, haa };
 struct RtsOptions {
     RtsAlgorithm algorithm = RtsAlgorithm::astar;
     HierarchyOptions hierarchy{};
@@ -313,6 +317,7 @@ struct RtsOptions {
     bool profile_timeline = false;
     RtsMovement movement = RtsMovement::avoid;
     RtsAvoidance avoidance = RtsAvoidance::adaptive;
+    RtsSpace space = RtsSpace::automatic;
 };
 
 class RtsMap {

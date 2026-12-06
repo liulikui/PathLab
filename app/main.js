@@ -24,14 +24,15 @@ for (let side = 1; side <= 7; side++) {
 const algorithms = [
   ['astar', 'A*', '启发式搜索'], ['dijkstra', 'Dijkstra', '最短路径'],
   ['jps', 'JPS', '跳点搜索'], ['flow', '流场', '目标反向传播'],
-  ['hpa', 'HPA*', '入口抽象'], ['mma', 'MMA', '连通区抽象'],
   ['theta', 'Theta*', '任意角度'], ['jps-plus', 'JPS+', '预计算跳点'],
   ['lpa', 'LPA*', '增量搜索'], ['dstar-lite', 'D* Lite', '移动起点重规划'],
   ['cpd', 'CPD', '压缩方向表'],
-  ['ch', 'CH', '收缩层次'], ['subgoal', 'Subgoal Graph', '障碍角点图'], ['haa', 'HAA*', '多尺寸门户'],
+  ['ch', 'CH', '收缩层次'], ['subgoal', 'Subgoal Graph', '障碍角点图'],
   ['anya', 'Anya 风格', '横向栅格区间'], ['polyanya', 'Polyanya 风格', '导航网格区间'],
 ];
-const navigationStructures = new Set(['hpa', 'mma', 'cpd', 'ch', 'subgoal', 'haa', 'polyanya']);
+const navigationStructures = [
+  ['auto', '算法默认'], ['hpa', 'HPA*', '入口抽象'], ['mma', 'MMA', '连通区抽象'], ['haa', 'HAA*', '多尺寸门户'],
+];
 const movementRules = ['常规避让', 'SC2 风格推挤', 'PIBT 协作', 'LaCAM 协作', '时空预约'];
 for (const id of ['demo-movement-rule', 'movement-rule']) {
   movementRules.forEach((label, rule) => $(id).add(new Option(label, rule)));
@@ -53,6 +54,8 @@ let layer = 0;
 let algorithm = 'astar';
 let gridAlgorithm = 'astar';
 let rtsAlgorithm = 'astar';
+let gridSpace = 'auto';
+let rtsSpace = 'auto';
 const selected = new Set();
 const footprints = { '2d': 1, rts: 1 };
 let preview = null;
@@ -106,20 +109,23 @@ let rtsWarmupTimer = null;
 const defaultSettings = { sector: 32, portals: 0, wide: 6, stride: 8, representative: 0, crossing: 0,
   trace: 25000, budget: 0, show: true };
 const localRefiners = ['theta', 'jps-plus', 'lpa', 'dstar-lite', 'cpd', 'ch', 'subgoal', 'anya', 'polyanya'];
-const preferences = Object.fromEntries(['hpa', 'mma', 'haa', ...localRefiners].map(id => [id, { ...defaultSettings }]));
+const preferences = Object.fromEntries(navigationStructures.map(([id]) => [id, { ...defaultSettings }]));
 const parameterInputs = {
   'sector-size': 'sector', 'portal-policy': 'portals', 'portal-wide': 'wide', 'portal-stride': 'stride',
   'region-representative': 'representative', 'region-crossing': 'crossing',
   'search-budget': 'budget', 'trace-limit': 'trace', 'show-sectors': 'show',
 };
 
-function hierarchical() {
-  return ['hpa', 'mma', 'haa'].includes(algorithm) || (mode === 'rts' && localRefiners.includes(algorithm));
+function selectedSpace() { return mode === 'rts' ? rtsSpace : mode === '2d' ? gridSpace : 'auto'; }
+function effectiveSpace() {
+  const space = selectedSpace();
+  return space === 'auto' && mode === 'rts' && localRefiners.includes(algorithm) ? 'hpa' : space;
 }
+function hierarchical() { return effectiveSpace() !== 'auto'; }
 function intervalSearch() { return algorithm === 'anya' || algorithm === 'polyanya'; }
 function usesPreprocessing() { return hierarchical() || intervalSearch() || ['jps-plus', 'cpd', 'ch', 'subgoal'].includes(algorithm); }
 function settings() {
-  return mode === '2d' && localRefiners.includes(algorithm) ? defaultSettings : preferences[algorithm] ?? defaultSettings;
+  return hierarchical() ? preferences[effectiveSpace()] : defaultSettings;
 }
 
 function refreshParameters(populate = true) {
@@ -127,13 +133,13 @@ function refreshParameters(populate = true) {
   $('hierarchy-settings').hidden = !visible || Boolean(avoidanceView);
   if (!visible) return;
   const options = settings();
-  const hpa = algorithm !== 'mma';
+  const hpa = effectiveSpace() !== 'mma';
   $('portal-settings').hidden = !hpa;
   $('threshold-settings').hidden = !hpa || options.portals !== 0;
   $('stride-settings').hidden = !hpa || options.portals !== 2;
   $('representative-settings').hidden = hpa;
   $('crossing-settings').hidden = hpa;
-  const name = localRefiners.includes(algorithm) ? 'HPA* 粗路径' : algorithm === 'haa' ? 'HAA*' : hpa ? 'HPA*' : 'MMA';
+  const name = navigationStructures.find(([id]) => id === effectiveSpace())[1];
   $('settings-summary').textContent = name + ' · ' + options.sector + ' × ' + options.sector;
   if (!populate) return;
   for (const [id, key] of Object.entries(parameterInputs)) {
@@ -170,6 +176,7 @@ function refreshControls() {
   $('dimensions').textContent = [grid.width, grid.height, ...(grid.depth > 1 ? [grid.depth] : [])].join(' × ');
   $('layer-tools').hidden = grid.depth === 1;
   $('rts-tools').hidden = !rts;
+  $('rts-avoidance-tools').hidden = !rts;
   $('sync-tools').hidden = !rts;
   $('avoidance-rule-label').hidden = !rts || !hierarchical() || Number($('movement-rule').value) >= 2;
   $('placement-settings').hidden = !rts || (!manual && brush !== 'place');
@@ -190,8 +197,12 @@ function refreshControls() {
     $('layers').replaceChildren(...Array.from({ length: grid.depth }, (_, z) => new Option('Z = ' + z, z, false, z === layer)));
   }
   const available = mode === '3d' ? algorithms.slice(0, 4).filter(([id]) => id !== 'jps') : algorithms;
-  const hasStructures = mode === '2d';
+  const hasStructures = mode !== '3d';
   $('navigation-structures').hidden = !hasStructures;
+  const hint = $('space-hint');
+  hint.hidden = selectedSpace() !== 'auto';
+  hint.textContent = rts ? (hierarchical() ? '当前算法通过 HPA* 建立粗路径。' : '在原始网格上寻路。') :
+    '使用所选算法自带的网格或索引。';
   $('mapf-settings').hidden = mode !== '2d';
   $('close-avoidance-demo').hidden = !avoidanceView;
   for (const id of ['terrain-tools', 'collision-tools', 'map-tools']) $(id).hidden = Boolean(avoidanceView);
@@ -202,10 +213,13 @@ function refreshControls() {
     invalidate();
     refreshControls();
   };
-  buttons($('route-algorithms'), available.filter(([id]) => !hasStructures || !navigationStructures.has(id)),
-    avoidanceView ? null : algorithm, selectAlgorithm);
-  buttons($('space-algorithms'), hasStructures ? available.filter(([id]) => navigationStructures.has(id)) : [],
-    avoidanceView ? null : algorithm, selectAlgorithm);
+  buttons($('route-algorithms'), available, algorithm, selectAlgorithm);
+  buttons($('space-algorithms'), hasStructures ? navigationStructures : [], selectedSpace(), id => {
+    if (rts) rtsSpace = id;
+    else gridSpace = id;
+    invalidate();
+    refreshControls();
+  });
   buttons($('brushes'), rts ? (manual || network ? manualBrushes : rtsBrushes) : baseBrushes, brush, id => {
     brush = id;
     refreshControls();
@@ -447,10 +461,10 @@ function update() {
   ] : [
     ...(hierarchical() ? [['抽象扩展', stats.abstract], ['细化路径格', stats.refined]] : [['已扩展', stats.expanded]]),
     ...(algorithm === 'jps' ? [['已扫描', stats.scanned], ['跳点事件', stats.jumps]] : []),
-    [intervalSearch() || algorithm === 'theta' ? '路径线段数' : '路径步数', result?.found ? result.steps : '—'],
-    intervalSearch() ? ['路径长度（格）', result?.length?.toFixed(3) ?? '—'] : ['整数代价', result?.cost ?? '—'],
+    [!hierarchical() && (intervalSearch() || algorithm === 'theta') ? '路径线段数' : '路径步数', result?.found ? result.steps : '—'],
+    intervalSearch() && !hierarchical() ? ['路径长度（格）', result?.length?.toFixed(3) ?? '—'] : ['整数代价', result?.cost ?? '—'],
     ...(result && hierarchical() ? [['抽象节点', result.nodes], ['有向边', result.edges]] : []),
-    ...(result && intervalSearch() ? [['通行区域', result.nodes]] : []),
+    ...(result && intervalSearch() && !hierarchical() ? [['通行区域', result.nodes]] : []),
     ...(result && usesPreprocessing() ? [['预计算', result.buildMs.toFixed(2) + ' ms']] : []),
     ...(result ? [['查询', result.queryMs.toFixed(2) + ' ms']] : []),
   ];
@@ -643,7 +657,7 @@ function makeScenario() {
     }
   }
   return { ...terrain, rts: { flags: rts.flags.slice() }, buildings: [...buildings], units,
-    edits: [], moves: [], changes: [], algorithm, movement: Number($('movement-rule').value),
+    edits: [], moves: [], changes: [], algorithm, space: rtsSpace, movement: Number($('movement-rule').value),
     avoidance: Number($('avoidance-rule').value), settings: { ...settings() } };
 }
 
@@ -685,7 +699,7 @@ async function loadRun(scenario, at = 0, bytes) {
       frame = 0;
       rtsHistory = false;
     } else {
-      const result = await searchNative(terrain, algorithm, { ...settings(), side: collisionSide() });
+      const result = await searchNative(terrain, algorithm, { ...settings(), side: collisionSide() }, selectedSpace());
       if (requestId !== generation) return false;
       run = result;
       frame = Math.min(at, lastFrame());
@@ -734,7 +748,7 @@ async function runAvoidanceDemo() {
     working = true;
     refreshControls();
     update();
-    const packet = await simulateAvoidanceNative(grid, rule, agents);
+    const packet = await simulateAvoidanceNative(grid, rule, agents, algorithm, settings(), gridSpace);
     if (requestId !== generation) return;
     run = packet;
     play();
@@ -1067,7 +1081,7 @@ function ownsNetworkUnit(peer, id) {
 
 function lockNetworkControls() {
   const locked = Boolean(network || networkConnecting);
-  for (const id of ['algorithms', 'map-size', 'rts-size', 'random-map', 'preset', 'clear',
+  for (const id of ['algorithms', 'navigation-structures', 'map-size', 'rts-size', 'random-map', 'preset', 'clear',
     'unit-type', 'place-unit', 'remove-unit', 'hierarchy-settings']) $(id).inert = locked;
   $('sync-host').disabled = locked;
   $('sync-join').disabled = locked;
@@ -1243,7 +1257,9 @@ async function connectNetwork(host) {
     if (mode !== 'rts' || generation !== originalGeneration) throw Error('联机操作已取消');
     worlds.set('rts', layout.terrain);
     rtsAlgorithm = layout.scenario.algorithm;
-    if (preferences[rtsAlgorithm]) Object.assign(preferences[rtsAlgorithm], layout.scenario.settings);
+    rtsSpace = layout.scenario.space;
+    const preference = rtsSpace === 'auto' && localRefiners.includes(rtsAlgorithm) ? 'hpa' : rtsSpace;
+    Object.assign(preferences[preference], layout.scenario.settings);
     $('unit-type').value = 'manual';
     $('movement-rule').value = String(layout.scenario.movement);
     $('avoidance-rule').value = String(layout.scenario.avoidance);

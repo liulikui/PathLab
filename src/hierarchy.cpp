@@ -630,14 +630,21 @@ SearchResult Hierarchy::find(Point start, Point goal, std::uint64_t budget,
                              const std::function<void(const Event&)>& on_event) const {
     return impl_->find(impl_->grid.id(start), impl_->grid.id(goal), budget, on_event);
 }
-HierarchyPlan Hierarchy::plan(Point start, Point goal, std::uint64_t budget) const {
-    return plan_avoiding(start, goal, budget, {});
+HierarchyPlan Hierarchy::plan(Point start, Point goal, std::uint64_t budget,
+                              const std::function<void(const Event&)>& on_event) const {
+    HierarchyPlan result;
+    const auto search = impl_->find(impl_->grid.id(start), impl_->grid.id(goal), budget, on_event, &result.waypoints);
+    result.status = search.status;
+    result.stats = search.stats;
+    return result;
 }
 
 HierarchyPlan Hierarchy::plan_avoiding(Point start, Point goal, std::uint64_t budget,
                                       const std::function<bool(Point, Point)>& crossing_allowed) const {
     HierarchyPlan result;
-    result.status = impl_->find(impl_->grid.id(start), impl_->grid.id(goal), budget, {}, &result.waypoints, crossing_allowed).status;
+    const auto search = impl_->find(impl_->grid.id(start), impl_->grid.id(goal), budget, {}, &result.waypoints, crossing_allowed);
+    result.status = search.status;
+    result.stats = search.stats;
     return result;
 }
 
@@ -821,9 +828,12 @@ std::size_t AnnotatedHierarchy::edge_count() const noexcept { return impl_->edge
 SearchResult AnnotatedHierarchy::find(Point start, Point goal, int footprint, const SearchOptions& options) const {
     return impl_->find(start, goal, footprint, options);
 }
-HierarchyPlan AnnotatedHierarchy::plan(Point start, Point goal, int footprint, std::uint64_t budget) const {
+HierarchyPlan AnnotatedHierarchy::plan(Point start, Point goal, int footprint, std::uint64_t budget,
+                                       const std::function<void(const Event&)>& on_event) const {
     HierarchyPlan result;
-    result.status = impl_->find(start, goal, footprint, {Algorithm::astar, budget}, &result.waypoints).status;
+    const auto search = impl_->find(start, goal, footprint, {Algorithm::astar, budget, on_event}, &result.waypoints);
+    result.status = search.status;
+    result.stats = search.stats;
     return result;
 }
 

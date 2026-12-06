@@ -100,7 +100,7 @@ canvas[data-dragging="true"] { cursor: grabbing; }
 .roster-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .roster-actions button { min-height: 30px; padding: 0 7px; font-size: 12px; }
 .roster-actions button[aria-pressed="true"] { border-color: #4ba38d; background: #203a39; color: #83f1d1; }
-#movement-rule-label, #avoidance-rule-label { margin-top: 8px; }
+#avoidance-rule-label { margin-top: 8px; }
 .sequencer { padding: 12px 14px; border-top: 1px solid var(--line); }
 .sequence-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .sequence-head output { color: var(--accent); font-size: 12px; }
@@ -192,7 +192,6 @@ dd { margin: 0; color: #e3eef0; text-align: right; }
   background: #10191e;
   font-family: monospace;
 }
-#navigation-structures { margin-top: 16px; }
 #mapf-settings select { width: 100%; }
 .demo-actions { display: grid; gap: 6px; margin-top: 8px; }
 .demo-actions button { min-height: 32px; font-size: 12px; }

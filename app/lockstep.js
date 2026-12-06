@@ -1,7 +1,7 @@
 import { MapGrid, TileMap } from './map-model.js';
-import { encodeRtsScenario, rtsAlgorithmIds } from './native.js';
+import { encodeRtsScenario, rtsAlgorithmIds, spaceIds } from './native.js';
 
-const protocol = 10;
+const protocol = 11;
 
 async function post(path, body, binary = false, keepalive = false) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-PathLab': '1' }, body, keepalive });
@@ -74,14 +74,18 @@ export function decodeRoomMap(buffer) {
     layer: read(0, 1) ? 'air' : 'ground', side: read(1, 7),
   }));
   const encodedAlgorithm = rtsAlgorithmIds[read(0, rtsAlgorithmIds.length - 1)];
-  const algorithm = encodedAlgorithm === 'sc2-legacy' ? 'astar' : encodedAlgorithm;
+  const legacySpace = ['hpa', 'mma', 'haa'].includes(encodedAlgorithm);
+  const algorithm = encodedAlgorithm === 'sc2-legacy' || legacySpace ? 'astar' : encodedAlgorithm;
   const settings = { sector: read(4, 64), portals: read(0, 2), wide: read(2, 64), stride: read(2, 64),
     representative: read(0, 1), crossing: read(0, 1), budget: read(0, 67108864), trace: read(0, 100000), show: true };
-  if ((algorithm === 'hpa' || algorithm === 'mma') && (settings.sector < 32 || settings.sector % 2)) {
+  const encodedMovement = read(0, 4);
+  const movement = encodedAlgorithm === 'sc2-legacy' ? 1 : encodedMovement;
+  const avoidance = cursor < values.length ? read(0, 5) : 0;
+  const encodedSpace = cursor < values.length ? spaceIds[read(0, spaceIds.length - 1)] : 'auto';
+  const space = encodedSpace === 'auto' && legacySpace ? encodedAlgorithm : encodedSpace;
+  if (space !== 'auto' && (settings.sector < 32 || settings.sector % 2)) {
     throw Error('联机分区边长需为 32–64 的偶数');
   }
-  const movement = read(0, 4);
-  const avoidance = cursor < values.length ? read(0, 5) : 0;
   const grid = new MapGrid(width, height, 1);
   const rts = new TileMap(grid);
   const flags = data.slice(headerEnd + 1, end);
@@ -91,6 +95,6 @@ export function decodeRoomMap(buffer) {
   }
   const goal = { x: gx, y: gy, z: 0 };
   const terrain = { grid, rts, buildings: new Set(buildings), start: units[0].position, goal, view: {}, manualUnits: units };
-  return { terrain, scenario: { ...terrain, buildings, rts: { flags }, units, algorithm, movement, avoidance, settings,
+  return { terrain, scenario: { ...terrain, buildings, rts: { flags }, units, algorithm, movement, avoidance, settings, space,
     edits: [], moves: [], changes: [] } };
 }

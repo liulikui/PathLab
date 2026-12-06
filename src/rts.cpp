@@ -1,6 +1,7 @@
 #include "pathlab/pathlab.hpp"
 #include "grid_path.hpp"
 #include "coordination.hpp"
+#include "navigation_query.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -348,6 +349,9 @@ bool extended_route(RtsAlgorithm algorithm) {
 
 Algorithm grid_algorithm(RtsAlgorithm algorithm) {
     switch (algorithm) {
+        case RtsAlgorithm::dijkstra: return Algorithm::dijkstra;
+        case RtsAlgorithm::jps: return Algorithm::jps;
+        case RtsAlgorithm::flow: return Algorithm::flow;
         case RtsAlgorithm::theta: return Algorithm::theta;
         case RtsAlgorithm::jps_plus: return Algorithm::jps_plus;
         case RtsAlgorithm::lpa: return Algorithm::lpa;
@@ -361,6 +365,14 @@ Algorithm grid_algorithm(RtsAlgorithm algorithm) {
 
 bool interval_route(RtsAlgorithm algorithm) {
     return algorithm == RtsAlgorithm::anya || algorithm == RtsAlgorithm::polyanya;
+}
+
+RtsSpace route_space(const RtsOptions& options) {
+    if (options.space != RtsSpace::automatic) return options.space;
+    if (options.algorithm == RtsAlgorithm::mma) return RtsSpace::mma;
+    if (options.algorithm == RtsAlgorithm::haa) return RtsSpace::haa;
+    if (options.algorithm == RtsAlgorithm::hpa || extended_route(options.algorithm)) return RtsSpace::hpa;
+    return RtsSpace::automatic;
 }
 
 Grid sector_clearance(const TerrainGraph& terrain, const Grid& world, Point origin, int span) {
@@ -436,8 +448,9 @@ SearchResult rts_route(const Graph& graph, Point start, Point goal,
     if (options.algorithm == RtsAlgorithm::sc2) {
         return search(graph, start, goal, {Algorithm::astar, options.max_expanded});
     }
-    if (options.algorithm == RtsAlgorithm::astar || options.algorithm == RtsAlgorithm::dijkstra ||
-        options.algorithm == RtsAlgorithm::flow) {
+    const auto space = route_space(options);
+    if (space == RtsSpace::automatic && (options.algorithm == RtsAlgorithm::astar ||
+        options.algorithm == RtsAlgorithm::dijkstra || options.algorithm == RtsAlgorithm::flow)) {
         const SearchOptions search_options{static_cast<Algorithm>(options.algorithm), options.max_expanded};
         const auto& terrain = static_cast<const TerrainGraph&>(graph);
         if (terrain.flat() && graph.size() >= 262144 &&
@@ -450,12 +463,12 @@ SearchResult rts_route(const Graph& graph, Point start, Point goal,
     }
     const auto& terrain = static_cast<const TerrainGraph&>(graph);
     const auto centers = terrain.centers();
-    if (extended_route(options.algorithm)) {
-        const auto fallback = Hierarchy(centers, Abstraction::hpa, options.hierarchy,
+    if (space != RtsSpace::automatic && (extended_route(options.algorithm) || options.space != RtsSpace::automatic)) {
+        const auto fallback = Hierarchy(centers, space == RtsSpace::mma ? Abstraction::mma : Abstraction::hpa, options.hierarchy,
             terrain.flat() ? nullptr : std::make_shared<TerrainGraph>(terrain));
-        if (options.algorithm == RtsAlgorithm::haa && terrain.flat())
-            return AnnotatedHierarchy(centers, {1}, options.hierarchy).find(start, goal, 1, {Algorithm::astar, options.max_expanded});
-        const auto plan = fallback.plan(start, goal, options.max_expanded);
+        const auto plan = space == RtsSpace::haa && terrain.flat()
+            ? AnnotatedHierarchy(centers, {1}, options.hierarchy).plan(start, goal, 1, options.max_expanded)
+            : fallback.plan(start, goal, options.max_expanded);
         if (plan.status != SearchStatus::found) { SearchResult result; result.status = plan.status; return result; }
         SearchResult result;
         result.path.push_back(start);
@@ -464,16 +477,12 @@ SearchResult rts_route(const Graph& graph, Point start, Point goal,
         const auto span = options.hierarchy.sector_size;
         for (const auto next : plan.waypoints) {
             SearchResult part;
-            if (options.algorithm != RtsAlgorithm::haa && current.x / span == next.x / span && current.y / span == next.y / span) {
+            if (current.x / span == next.x / span && current.y / span == next.y / span) {
                 const Point origin{current.x / span * span, current.y / span * span};
                 const auto crop = sector_clearance(terrain, centers, origin, span);
                 const Point a{current.x - origin.x, current.y - origin.y}, b{next.x - origin.x, next.y - origin.y};
                 try {
-                    if (interval_route(options.algorithm))
-                        part = mesh_segment(NavigationMesh::from_grid(crop, options.algorithm == RtsAlgorithm::polyanya), crop, a, b, 4096);
-                    else part = search(crop, a, b, {grid_algorithm(options.algorithm), options.max_expanded});
-                    if (options.algorithm == RtsAlgorithm::theta && part.status == SearchStatus::found)
-                        part = discrete_segments(crop, part.path, part);
+                    part = detail::refine_sector(crop, a, b, options.algorithm, {Algorithm::astar, options.max_expanded});
                     part = translate_and_validate(std::move(part), terrain, origin);
                 } catch (const std::length_error&) {
                     // Use the existing bounded refinement when a local index is too dense.
@@ -511,6 +520,29 @@ SearchResult rts_route(const Graph& graph, Point start, Point goal,
 }
 
 } // namespace
+
+SearchResult detail::refine_sector(const Grid& grid, Point from, Point goal, RtsAlgorithm algorithm,
+                                   SearchOptions options) {
+    if (interval_route(algorithm)) {
+        return mesh_segment(NavigationMesh::from_grid(grid, algorithm == RtsAlgorithm::polyanya),
+                            grid, from, goal, options.max_expanded ? options.max_expanded : 4096);
+    }
+    options.algorithm = grid_algorithm(algorithm);
+    if (algorithm == RtsAlgorithm::astar) {
+        SearchResult direct;
+        if (detail::straight_grid_path(from, goal, [&](Point a, Point b) {
+            return grid.neighbor(grid.id(a), b.x - a.x, b.y - a.y) != no_cell;
+        }, direct.path)) {
+            direct.status = SearchStatus::found;
+            direct.cost = grid.estimate(grid.id(from), grid.id(goal));
+            return direct;
+        }
+    }
+    auto result = search(grid, from, goal, options);
+    if (algorithm == RtsAlgorithm::theta && result.status == SearchStatus::found)
+        return discrete_segments(grid, result.path, result);
+    return result;
+}
 
 RtsMap::RtsMap(int width, int height) : grid_(width, height), tiles_(std::make_shared<detail::Buffer<Tile, MemoryKind::terrain>>(grid_.size())) {}
 
@@ -633,7 +665,8 @@ void Squad::prepare_navigation() {
         static_graphs_.clear();
         index_revision_ = map_.revision();
     }
-    const auto method = options_.algorithm == RtsAlgorithm::mma ? Abstraction::mma : Abstraction::hpa;
+    const auto space = route_space(options_);
+    const auto method = space == RtsSpace::mma ? Abstraction::mma : Abstraction::hpa;
     std::set<Layer> annotated_changed;
     for (const auto& state : units_) {
         const auto& unit = state.unit;
@@ -643,12 +676,12 @@ void Squad::prepare_navigation() {
         auto terrain = std::make_shared<TerrainGraph>(static_cast<TerrainGraph&>(*graph));
         terrain->prepare_static_collision();
         static_graphs_.emplace(key, terrain);
-        if (options_.algorithm == RtsAlgorithm::haa && terrain->flat() && key.second <= 7)
+        if (space == RtsSpace::haa && terrain->flat() && key.second <= 7)
             annotated_changed.insert(unit.layer);
         if (!hierarchical()) continue;
         auto index = std::make_unique<Hierarchy>(terrain->centers(), method, options_.hierarchy,
             terrain->flat() ? nullptr : terrain);
-        if (staged_planning() && options_.algorithm == RtsAlgorithm::mma) index->prepare_mma_landmarks();
+        if (staged_planning() && space == RtsSpace::mma) index->prepare_mma_landmarks();
         indexes_.emplace(key, std::move(index));
     }
     for (const auto layer : annotated_changed) {
@@ -663,7 +696,7 @@ void Squad::prepare_navigation() {
 }
 
 bool Squad::hierarchical() const noexcept {
-    return options_.algorithm == RtsAlgorithm::hpa || options_.algorithm == RtsAlgorithm::mma || extended_route(options_.algorithm);
+    return route_space(options_) != RtsSpace::automatic;
 }
 
 bool Squad::staged_planning() const noexcept {
@@ -942,14 +975,25 @@ SearchResult Squad::experimental_segment(const Unit& unit, Point from, Point goa
         }
         path = state.search.find(query);
     } else {
-        path = search(crop, a, b, query);
-        if (path.status == SearchStatus::found) path = discrete_segments(crop, path.path, path);
+        path = detail::refine_sector(crop, a, b, algorithm, query);
     }
     return translate_and_validate(std::move(path), terrain, origin);
 }
 
 SearchResult Squad::segment_route(UnitState& state, Point from, Point goal, const Graph& clearance, bool prefetch) {
-    if (extended_route(options_.algorithm) && options_.algorithm != RtsAlgorithm::haa) {
+    const auto direct = [&] {
+        return measured(state, tick_, options_.profile_timeline,
+            prefetch ? "Hierarchy::prefetch" : "Hierarchy::straight stage", [&] {
+                return straight_stage(clearance, from, goal);
+            });
+    };
+    const bool straight_first = options_.algorithm == RtsAlgorithm::astar && options_.space != RtsSpace::automatic;
+    if (straight_first) {
+        auto result = direct();
+        if (result.status == SearchStatus::found) return result;
+    }
+    if ((extended_route(options_.algorithm) && options_.algorithm != RtsAlgorithm::haa) ||
+        options_.space != RtsSpace::automatic) {
         try {
             auto result = measured(state, tick_, options_.profile_timeline, algorithm_name(options_.algorithm), [&] {
                 return experimental_segment(state.unit, from, goal);
@@ -964,15 +1008,17 @@ SearchResult Squad::segment_route(UnitState& state, Point from, Point goal, cons
     };
     if (prefetch) {
         return measured(state, tick_, options_.profile_timeline, "Hierarchy::prefetch", [&] {
-            auto direct = straight_stage(clearance, from, goal);
-            if (direct.status == SearchStatus::found) return direct;
+            if (!straight_first) {
+                auto result = straight_stage(clearance, from, goal);
+                if (result.status == SearchStatus::found) return result;
+            }
             return detailed();
         });
     }
-    auto direct = measured(state, tick_, options_.profile_timeline, "Hierarchy::straight stage", [&] {
-        return straight_stage(clearance, from, goal);
-    });
-    if (direct.status == SearchStatus::found) return direct;
+    if (!straight_first) {
+        auto result = direct();
+        if (result.status == SearchStatus::found) return result;
+    }
     return measured(state, tick_, options_.profile_timeline, "Hierarchy::refine", detailed);
 }
 
@@ -1718,6 +1764,7 @@ std::uint64_t Squad::state_hash() const noexcept {
     hash.add(idle_steps_); hash.add(static_cast<unsigned>(options_.algorithm));
     hash.add(static_cast<unsigned>(options_.movement)); hash.add(options_.max_expanded);
     hash.add(static_cast<unsigned>(options_.avoidance));
+    if (options_.space != RtsSpace::automatic) hash.add(static_cast<unsigned>(options_.space));
     hash.add(options_.incremental_hierarchy); hash.add(options_.shared_unit_occupancy);
     const auto& h = options_.hierarchy;
     hash.add(h.sector_size); hash.add(static_cast<unsigned>(h.hpa_portals)); hash.add(h.hpa_wide_entrance);
