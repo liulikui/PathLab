@@ -164,6 +164,10 @@ void pl_squad_destroy(pl_squad* squad);
 int pl_squad_command(pl_squad* squad, pl_point point);
 int pl_squad_command_selected(pl_squad* squad, pl_point point, const int32_t* unit_ids, size_t count);
 int pl_squad_set_unit_footprint(pl_squad* squad, int32_t unit_id, int32_t side);
+/* Sets simulation ticks per self-propelled grid step (1-4). */
+int pl_squad_set_unit_move_interval(pl_squad* squad, int32_t unit_id, int32_t ticks);
+/* Returns 0 for an invalid squad or unit index. */
+int pl_squad_unit_move_interval(const pl_squad* squad, size_t index);
 int pl_squad_step(pl_squad* squad);
 int pl_squad_set_movement_rule(pl_squad* squad, pl_rts_movement movement);
 int pl_squad_set_avoidance(pl_squad* squad, pl_rts_avoidance avoidance);

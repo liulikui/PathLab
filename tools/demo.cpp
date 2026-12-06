@@ -441,6 +441,10 @@ void Demo::json_frame(const Squad& squad, const std::vector<std::int32_t>& reloc
         append_integer(json, unit.radius);
         json += ",\"side\":";
         append_integer(json, unit.footprint_side ? unit.footprint_side : unit.radius * 2 + 1);
+        if (unit.move_interval != 1) {
+            json += ",\"moveInterval\":";
+            append_integer(json, unit.move_interval);
+        }
         json += ",\"position\":";
         append_point(json, unit.position);
         if (state.pushed_by) {
@@ -747,6 +751,10 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     if (input.peek() != std::char_traits<char>::eof()) {
         setup.options.space = static_cast<RtsSpace>(io.read(0, 3));
     }
+    input >> std::ws;
+    if (input.peek() != std::char_traits<char>::eof()) {
+        for (auto& unit : setup.units) unit.move_interval = io.read(1, 4);
+    }
     state_ = std::make_unique<State>(std::move(setup));
     output << "{\"frames\":[";
     io.json_frame(state_->squad);
@@ -772,7 +780,7 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     struct Action { int type, id, value; std::vector<std::int32_t> units; };
     std::vector<Action> actions;
     for (int i = 0; i < count; ++i) {
-        const auto type = io.read(0, 7);
+        const auto type = io.read(0, 8);
         if (type == 6 && lockstep) throw std::invalid_argument("Cannot duplicate units in a room");
         if (type == 0 || type == 6 || type == 7) {
             const auto target = grid.id(io.read_point(grid));
@@ -782,10 +790,10 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
             continue;
         }
         const auto id =
-            type == 3 ? io.read(1, static_cast<int>(squad.units().size())) : io.read(0, grid.size() - 1);
+            (type == 3 || type == 8) ? io.read(1, static_cast<int>(squad.units().size())) : io.read(0, grid.size() - 1);
         const auto value =
             type == 1 ? io.read(0, 1) : type == 4 ? io.read(0, static_cast<int>(RtsMovement::reservation)) :
-            type == 5 ? io.read(0, 5) : type == 2 ? io.read(0, 15) : io.read(1, 7);
+            type == 5 ? io.read(0, 5) : type == 2 ? io.read(0, 15) : io.read(1, type == 8 ? 4 : 7);
         actions.push_back({type, id, value, {}});
     }
     std::vector<std::size_t> rejected;
@@ -816,6 +824,8 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
             squad.set_movement_rule(static_cast<RtsMovement>(value));
         } else if (type == 5) {
             squad.set_avoidance(static_cast<RtsAvoidance>(value));
+        } else if (type == 8) {
+            if (!squad.set_unit_move_interval(id, value)) rejected.push_back(i);
         } else if (type == 2 ? !Demo::change_rts_tile(*map, squad, id, value) : !squad.set_unit_footprint(id, value)) {
             rejected.push_back(i);
         }

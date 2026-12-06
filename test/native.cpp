@@ -481,6 +481,40 @@ void rts_placement_test() {
             "RTS group copy partially changed a full map");
 }
 
+void rts_move_interval_test() {
+    const RtsMap map(128, 128);
+    const std::vector<Unit> units{{1, {10, 10}, Layer::ground, 0, 3},
+                                  {2, {10, 24}, Layer::ground, 0, 3, 4}};
+    for (const auto movement : {RtsMovement::avoid, RtsMovement::sc2_push, RtsMovement::pibt,
+                                RtsMovement::lacam, RtsMovement::reservation}) {
+        RtsOptions options;
+        options.movement = movement;
+        options.shared_unit_occupancy = true;
+        Squad squad(map, units, options);
+        options.profile_timeline = true;
+        Squad replay(map, units, options);
+        for (auto* current : {&squad, &replay}) {
+            require(!current->set_unit_move_interval(2, 0) && !current->set_unit_move_interval(9, 2),
+                    "Invalid RTS move interval was accepted");
+            current->command({30, 10}, {1});
+            current->command({30, 24}, {2});
+        }
+        for (int tick = 1; tick <= 9; ++tick) {
+            squad.step();
+            replay.step();
+            require(squad.units()[0].unit.position.x == 10 + tick &&
+                    squad.units()[1].unit.position.x == 11 + (tick - 1) / 4,
+                    "RTS movement ignored unit move intervals");
+            require(squad.state_hash() == replay.state_hash(), "RTS movement cadence diverged in replay");
+        }
+        require(squad.set_unit_move_interval(2, 1), "Could not change a moving unit's RTS interval");
+        squad.step();
+        require(squad.units()[1].unit.position.x == 14, "RTS move interval edit was not applied live");
+        require(squad.set_unit_move_interval(2, 3) && !squad.place_units({30, 36}, 2, {2}, true).empty() &&
+                squad.units().back().unit.move_interval == 3, "RTS duplicate lost its move interval");
+    }
+}
+
 void large_grid_crossing_repair_test() {
     const RtsMap map(2048, 2048);
     RtsOptions options;
@@ -1049,6 +1083,7 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         rts_algorithm_extensions();
         rts_coordinated_movement_tests();
         rts_placement_test();
+        rts_move_interval_test();
         large_grid_crossing_repair_test();
         collision_tests();
         group_move_test();

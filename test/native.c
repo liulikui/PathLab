@@ -79,6 +79,9 @@ int pathlab_test_c(pathlab_lab_write write, void* user) {
     pl_rts_destroy(map);
     ok = ok && pl_squad_set_avoidance(squad, PL_RTS_LOCAL_REPAIR) &&
         pl_squad_set_movement_rule(squad, PL_RTS_PIBT) && pl_squad_command(squad, goal) &&
+        pl_squad_unit_move_interval(squad, 0) == 1 && pl_squad_set_unit_move_interval(squad, 1, 3) &&
+        pl_squad_unit_move_interval(squad, 0) == 3 && !pl_squad_set_unit_move_interval(squad, 1, 5) &&
+        pl_squad_unit_move_interval(squad, 1) == 0 &&
         pl_squad_step(squad) && pl_squad_tick(squad) == 1;
     pl_squad_destroy(squad);
     if (!ok) {

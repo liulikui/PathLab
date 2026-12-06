@@ -53,6 +53,15 @@ let rtsAlgorithm = 'astar';
 let gridSpace = 'auto';
 let rtsSpace = 'auto';
 const selected = new Set();
+let savingControlGroup = false;
+const groupButtons = Array.from({ length: 9 }, (_, index) => {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = index + 1;
+  button.onclick = () => useControlGroup(index, savingControlGroup);
+  $('control-groups').append(button);
+  return button;
+});
 const footprints = { '2d': 1, rts: 1 };
 let preview = null;
 let tileEdits = new Map();
@@ -209,6 +218,8 @@ function refreshControls() {
   $('dimensions').textContent = [grid.width, grid.height, ...(grid.depth > 1 ? [grid.depth] : [])].join(' × ');
   $('layer-tools').hidden = grid.depth === 1;
   $('rts-tools').hidden = !rts;
+  $('unit-orders').hidden = !rts;
+  if (rts) refreshControlGroups();
   $('rts-avoidance-tools').hidden = !rts;
   $('sync-tools').hidden = !rts;
   $('avoidance-rule-label').hidden = !rts || !hierarchical() || Number($('movement-rule').value) >= 2;
@@ -400,6 +411,7 @@ function switchWorld(next, replace) {
   layer = 0;
   brush = mode === 'rts' ? 'select' : 'wall';
   selected.clear();
+  savingControlGroup = false;
   hover = null;
   drag = null;
   clearMarquee();
@@ -557,6 +569,16 @@ function updateUnitControls(squad) {
   if (!rts) return;
   const field = $('footprint-unit');
   const units = squad?.units ?? [];
+  const speed = $('unit-move-interval');
+  let interval;
+  for (const id of selected) {
+    const unit = units[id - 1];
+    if (!unit || (network?.started && !ownsNetworkUnit(network, id))) continue;
+    const value = unit.moveInterval ?? 1;
+    interval = interval === undefined || interval === value ? value : '';
+  }
+  speed.value = interval ?? '';
+  speed.disabled = working || interval === undefined || Boolean(network && !network.started);
   if (field.options.length !== units.length + 1) {
     const old = field.value;
     field.replaceChildren(new Option('新编组默认值', '0'), ...units.map(unit => new Option('单位 ' + unit.id, unit.id)));
@@ -720,7 +742,8 @@ function makeScenario() {
       break;
     }
   }
-  return { ...terrain, rts: { flags: rts.flags.slice() }, buildings: [...buildings], units,
+  return { ...terrain, rts: { flags: rts.flags.slice() }, buildings: [...buildings],
+    units: units.map(unit => ({ ...unit, moveInterval: terrain.moveIntervals?.get(unit.id) ?? unit.moveInterval ?? 1 })),
     edits: [], moves: [], changes: [], algorithm, space: rtsSpace, movement: Number($('movement-rule').value),
     avoidance: Number($('avoidance-rule').value), settings: { ...settings() } };
 }
@@ -957,7 +980,7 @@ function scenarioAtPlayhead() {
   syncTerrainAt(tick);
   const buildings = buildingsAt(run.scenario, tick);
   return { ...run.scenario, rts: { flags: terrain.rts.flags.slice() }, buildings: [...buildings],
-    units: currentSquad().units.map(({ id, position, side, layer }) => ({ id, position, side, layer })),
+    units: currentSquad().units.map(rosterUnit),
     moves: [], edits: [], changes: [] };
 }
 
@@ -995,7 +1018,7 @@ async function applyRtsActions(actions) {
   const newSession = !run?.session || (rtsHistory && frame < lastFrame());
   // The command is applied at the native frontier. Buffered frames already
   // describe the safe motion from the interpolated pose to that boundary.
-  const preservePlayback = !newSession && Boolean(rtsPlayback) && [0, 4, 5].includes(actions[0]?.type);
+  const preservePlayback = !newSession && Boolean(rtsPlayback) && [0, 4, 5, 8].includes(actions[0]?.type);
   if (!preservePlayback) pause();
   if (newSession) {
     if (!run?.session && !network) {
@@ -1025,7 +1048,8 @@ async function applyRtsActions(actions) {
     appendLivePacket(live, packet);
     rtsHistory = false;
     if (placement && !packet.rejected.length) {
-      terrain.manualUnits = packet.frames[0].units.map(({ id, position, side, layer }) => ({ id, position, side, layer }));
+      terrain.manualUnits = packet.frames[0].units.map(rosterUnit);
+      terrain.moveIntervals = undefined;
       $('unit-type').value = 'manual';
       if (packet.copies?.length) {
         selected.clear();
@@ -1074,6 +1098,10 @@ function recordActions(live, packet, actions) {
     else if (action.type === 2) scenario.changes.push({ tick, id: action.id, value: action.value });
     else if (action.type === 4) scenario.movement = action.value;
     else if (action.type === 5) scenario.avoidance = action.value;
+    else if (action.type === 8) {
+      terrain.moveIntervals ??= new Map();
+      terrain.moveIntervals.set(action.id, action.value);
+    }
   }
   if (actions.length) {
     terrain.buildings = buildingsAt(scenario, Infinity);
@@ -1223,7 +1251,7 @@ function queueNetworkActions(actions) {
       $('sync-state').textContent = '开始同步后可修改地形和单位设置';
       continue;
     }
-    if ((action.type === 3 && !ownsNetworkUnit(peer, action.id)) || ([4, 5].includes(action.type) && !peer.host)) {
+    if (([3, 8].includes(action.type) && !ownsNetworkUnit(peer, action.id)) || ([4, 5].includes(action.type) && !peer.host)) {
       $('sync-state').textContent = '只能调整本机单位，移动规则由房主设置';
       continue;
     }
@@ -1256,6 +1284,7 @@ async function adoptNetworkStart(peer) {
   if (network !== peer) return false;
   const { terrain: arena, scenario } = decodeRoomMap(bytes);
   arena.view = terrain.view;
+  arena.controlGroups = terrain.controlGroups;
   terrain = arena;
   scenario.view = arena.view;
   worlds.set('rts', arena);
@@ -1267,10 +1296,12 @@ async function adoptNetworkStart(peer) {
   }
   peer.hash = run.hash;
   const owned = new Set(scenario.units.filter(unit => ownsNetworkUnit(peer, unit.id)).map(unit => unit.id));
+  if (arena.controlGroups) arena.controlGroups = arena.controlGroups.map(ids => ids.filter(id => owned.has(id)));
   peer.queue = peer.queue.map(action => ({ ...action, ids: action.ids.filter(id => owned.has(id)) }))
     .filter(action => action.ids.length && (!action.anchor || action.ids.includes(action.anchor)));
   peer.starting = false;
   peer.started = true;
+  refreshControlGroups();
   renderNetworkStatus(peer);
   play();
   return true;
@@ -1353,6 +1384,7 @@ async function connectNetwork(host) {
     const bytes = await roomMap(peer);
     const layout = decodeRoomMap(bytes);
     if (mode !== 'rts' || generation !== originalGeneration) throw Error('联机操作已取消');
+    if (host) layout.terrain.controlGroups = terrain.controlGroups;
     worlds.set('rts', layout.terrain);
     rtsAlgorithm = layout.scenario.algorithm;
     rtsSpace = layout.scenario.space;
@@ -1440,7 +1472,44 @@ function updateUnitSelection(preferred) {
   const id = selected.has(preferred) ? preferred : selected.has(current) ? current :
     (selected.values().next().value ?? 0);
   field.value = String(id);
+  refreshControlGroups();
   update();
+}
+
+function refreshControlGroups() {
+  const groups = terrain.controlGroups;
+  for (const [index, button] of groupButtons.entries()) {
+    const ids = groups?.[index];
+    const count = ids?.length ?? 0;
+    button.disabled = !count && !savingControlGroup;
+    button.dataset.assigned = String(Boolean(count));
+    button.setAttribute('aria-pressed', String(Boolean(count) && count === selected.size && ids.every(id => selected.has(id))));
+    button.title = '编组 ' + (index + 1) + (count ? ' · ' + count + ' 个单位' : ' · 空');
+    button.setAttribute('aria-label', button.title);
+  }
+  const save = $('save-control-group');
+  save.setAttribute('aria-pressed', String(savingControlGroup));
+  save.textContent = savingControlGroup ? '请选择编号' : '保存编组';
+}
+
+function useControlGroup(index, save) {
+  const units = currentSquad().units;
+  const canSelect = unit => !network?.started || ownsNetworkUnit(network, unit.id);
+  savingControlGroup = false;
+  if (save) {
+    terrain.controlGroups ??= [];
+    terrain.controlGroups[index] = units.filter(unit => selected.has(unit.id) && canSelect(unit)).map(unit => unit.id);
+    refreshControlGroups();
+    return;
+  }
+  const ids = new Set(terrain.controlGroups?.[index]);
+  if (!ids.size) return;
+  selected.clear();
+  for (const unit of units) {
+    if (ids.has(unit.id) && canSelect(unit)) selected.add(unit.id);
+  }
+  setRosterBrush('select');
+  updateUnitSelection();
 }
 
 function clearMarquee() {
@@ -1470,9 +1539,19 @@ function unitToPlace(position) {
   return { position, side: Number($('placement-side').value), layer: $('placement-layer').value };
 }
 
+function rosterUnit({ id, position, side, layer, moveInterval = 1 }) {
+  return { id, position, side, layer, moveInterval };
+}
+
+function remapControlGroups(groups, roster) {
+  if (!groups) return;
+  const remapped = new Map(roster.map((unit, index) => [unit.id, index + 1]));
+  return groups.map(ids => ids.filter(id => remapped.has(id)).map(id => remapped.get(id)));
+}
+
 function editManualRoster(point, sideChange) {
   if (working) return;
-  const units = currentSquad().units.map(({ id, position, side, layer }) => ({ id, position, side, layer }));
+  const units = currentSquad().units.map(rosterUnit);
   const { grid, rts } = terrain;
   const tick = rtsTick();
   const scenario = run?.scenario;
@@ -1489,8 +1568,10 @@ function editManualRoster(point, sideChange) {
     return;
   }
   if (sideChange) units[units.indexOf(hit)] = edited;
-  terrain.manualUnits = (sideChange ? units : edited ? [...other, edited] : other)
-    .map((unit, index) => ({ ...unit, id: index + 1 }));
+  const roster = sideChange ? units : edited ? [...other, edited] : other;
+  if (!edited && hit) terrain.controlGroups = remapControlGroups(terrain.controlGroups, roster);
+  terrain.manualUnits = roster.map((unit, index) => ({ ...unit, id: index + 1 }));
+  terrain.moveIntervals = undefined;
   $('unit-type').value = 'manual';
   terrain.buildings = buildings;
   if (!sideChange) {
@@ -1722,6 +1803,9 @@ $('unit-type').onchange = () => {
   const type = $('unit-type').value;
   if (type === 'heavy') footprints.rts = 3;
   selected.clear();
+  terrain.controlGroups = undefined;
+  terrain.moveIntervals = undefined;
+  savingControlGroup = false;
   invalidate();
   setRosterBrush(type === 'manual' ? 'place' : 'select');
 };
@@ -1753,9 +1837,37 @@ $('place-unit').onclick = () => {
   setRosterBrush(brush === 'place' ? 'select' : 'place');
 };
 $('remove-unit').onclick = () => setRosterBrush(brush === 'remove-unit' ? 'select' : 'remove-unit');
+$('save-control-group').onclick = () => {
+  savingControlGroup = !savingControlGroup;
+  refreshControlGroups();
+};
+$('unit-move-interval').onchange = async event => {
+  const value = Number(event.target.value);
+  const actions = currentSquad().units.filter(unit => selected.has(unit.id) &&
+    (!network?.started || ownsNetworkUnit(network, unit.id))).map(unit => ({ type: 8, id: unit.id, value }));
+  const world = terrain;
+  for (let offset = 0; offset < actions.length && terrain === world && mode === 'rts'; offset += 20000) {
+    await issueRts(actions.slice(offset, offset + 20000));
+  }
+  if (terrain === world && mode === 'rts') updateUnitControls(currentSquad());
+};
 window.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || mode !== 'rts' || $('map-view').hidden ||
-      event.target instanceof HTMLSelectElement) return;
+  if (mode !== 'rts' || $('map-view').hidden || event.defaultPrevented || event.isComposing) return;
+  if (event.key !== 'Escape') {
+    if (event.altKey || event.target.closest?.('input, select, textarea, [contenteditable]')) return;
+    const digit = /^(?:Digit|Numpad)([1-9])$/.exec(event.code)?.[1] ?? /^[1-9]$/.exec(event.key)?.[0];
+    if (!digit || event.repeat) return;
+    event.preventDefault();
+    useControlGroup(Number(digit) - 1, event.shiftKey || event.ctrlKey || event.metaKey || savingControlGroup);
+    return;
+  }
+  if (event.target instanceof HTMLSelectElement) return;
+  if (savingControlGroup) {
+    savingControlGroup = false;
+    refreshControlGroups();
+    event.preventDefault();
+    return;
+  }
   if (marquee) {
     const { pointer } = marquee;
     clearMarquee();
@@ -1796,7 +1908,8 @@ $('clear').onclick = () => {
   if (mode === '2d') updateMapSize(terrain.grid.width, terrain.grid.height, false);
   else if (mode === 'rts') {
     worlds.set('rts', { ...resizeTerrain(terrain, terrain.grid.width, terrain.grid.height, false),
-      manualUnits: terrain.manualUnits, view: terrain.view });
+      manualUnits: terrain.manualUnits, moveIntervals: terrain.moveIntervals,
+      controlGroups: terrain.controlGroups, view: terrain.view });
     switchWorld('rts');
   }
   else switchWorld(mode, false);
@@ -1820,10 +1933,14 @@ $('rts-size').onsubmit = event => {
   const width = Number($('rts-width').value), height = Number($('rts-height').value);
   if (width === terrain.grid.width && height === terrain.grid.height) return;
   const resized = resizeTerrain(terrain, width, height);
-  const manualUnits = (terrain.manualUnits ?? []).filter(unit =>
-    canPlaceUnit(resized.grid, resized.rts, resized.buildings, unit, []))
-    .map((unit, index) => ({ ...unit, id: index + 1 }));
-  worlds.set('rts', { ...resized, manualUnits, view: {} });
+  const roster = (terrain.manualUnits ?? []).filter(unit =>
+    canPlaceUnit(resized.grid, resized.rts, resized.buildings, unit, []));
+  const manual = $('unit-type').value === 'manual';
+  const manualUnits = roster.map((unit, index) => ({ ...unit, id: index + 1,
+    moveInterval: (manual ? terrain.moveIntervals?.get(unit.id) : undefined) ?? unit.moveInterval }));
+  const controlGroups = manual ? remapControlGroups(terrain.controlGroups, roster) : terrain.controlGroups;
+  worlds.set('rts', { ...resized, manualUnits, controlGroups,
+    moveIntervals: manual ? undefined : terrain.moveIntervals, view: {} });
   switchWorld('rts');
 };
 $('random-map').onsubmit = event => {

@@ -357,6 +357,7 @@ struct Unit {
     Layer layer = Layer::ground;
     int radius = 0;
     int footprint_side = 0;
+    int move_interval = 1; // Simulation ticks per self-propelled grid step (1-4).
 };
 
 struct UnitState {
@@ -376,6 +377,7 @@ struct UnitState {
     bool segment_blocked = false;
     bool direct_segments = false;
     bool target_redirected = false;
+    std::uint64_t next_move_tick = 0;
 };
 
 class Squad {
@@ -390,6 +392,7 @@ public:
                                           const std::vector<std::int32_t>& selected_ids, bool duplicate = false);
     void step();
     bool set_unit_footprint(std::int32_t id, int side);
+    bool set_unit_move_interval(std::int32_t id, int ticks);
     void set_movement_rule(RtsMovement movement);
     void set_avoidance(RtsAvoidance avoidance);
     std::uint64_t tick() const noexcept { return tick_; }

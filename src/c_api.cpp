@@ -357,8 +357,19 @@ int pl_squad_set_unit_footprint(pl_squad* squad, int32_t unit_id, int32_t side) 
         return 1;
     });
 }
+int pl_squad_set_unit_move_interval(pl_squad* squad, int32_t unit_id, int32_t ticks) {
+    return guarded(0, [&] {
+        if (!checked(squad).value.set_unit_move_interval(unit_id, ticks)) {
+            throw std::invalid_argument("Move interval must be 1-4 ticks for a known unit");
+        }
+        return 1;
+    });
+}
 uint64_t pl_squad_tick(const pl_squad* squad) { return squad ? squad->value.tick() : 0; }
 size_t pl_squad_size(const pl_squad* squad) { return squad ? squad->value.units().size() : 0; }
+int pl_squad_unit_move_interval(const pl_squad* squad, size_t index) {
+    return index < pl_squad_size(squad) ? squad->value.units()[index].unit.move_interval : 0;
+}
 int pl_squad_unit_at(const pl_squad* squad, size_t index, pl_unit_state* state) {
     if (!state || index >= pl_squad_size(squad)) return 0;
     const auto& source = squad->value.units()[index];

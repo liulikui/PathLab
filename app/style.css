@@ -159,6 +159,10 @@ canvas[data-moving-units="true"] { cursor: move; }
 .roster-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .roster-actions button { min-height: 30px; padding: 0 7px; font-size: 12px; }
 .roster-actions button[aria-pressed="true"] { border-color: #4ba38d; background: #203a39; color: #83f1d1; }
+#control-groups { display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 3px; }
+#control-groups button { min-height: 29px; padding: 0; color: var(--muted); }
+#control-groups button[data-assigned="true"] { color: var(--accent); }
+#control-groups button[aria-pressed="true"] { border-color: #4ba38d; background: #203a39; }
 #avoidance-rule-label { margin-top: 8px; }
 .sequencer {
   --sequence-height: clamp(116px, 19dvh, 208px);

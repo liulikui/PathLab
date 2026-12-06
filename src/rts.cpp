@@ -648,6 +648,9 @@ Squad::Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& optio
     std::map<std::pair<Layer, int>, std::shared_ptr<const Graph>> spawn_graphs;
     units_.reserve(units.size());
     for (const auto unit : units) {
+        if (unit.move_interval < 1 || unit.move_interval > 4) {
+            throw std::invalid_argument("RTS move interval must be 1-4 ticks");
+        }
         const auto [entry, inserted] = spawn_graphs.try_emplace({unit.layer, unit_side(unit)});
         if (inserted) entry->second = map_.graph(unit.layer, unit.radius, {}, unit_side(unit));
         const auto& graph = *entry->second;
@@ -840,6 +843,7 @@ std::vector<std::int32_t> Squad::place_units(Point target, std::int32_t anchor,
             state.pushed_by.reset();
             state.target_redirected = false;
             state.unit = placed[i];
+            state.next_move_tick = 0;
         }
     }
     for (const auto& unit : placed) mark_occupancy(unit, true);
@@ -1253,8 +1257,12 @@ bool Squad::cooperative_step(UnitState& state, const Graph& live, const Graph& t
         if (&other == &state || occupancy_group(other.unit.layer) != occupancy_group(state.unit.layer)) continue;
         MotionPrediction prediction{other.unit, {}};
         prediction.positions[0] = other.unit.position;
+        const auto wait = other.next_move_tick > tick_ ? other.next_move_tick - tick_ : 0;
         for (std::size_t t = 1; t < prediction.positions.size(); ++t) {
-            prediction.positions[t] = other.path.empty() ? other.unit.position : other.path[std::min(t, other.path.size()) - 1];
+            const auto steps = other.unit.move_interval == 1 ? t :
+                t <= wait ? 0 : 1 + (t - wait - 1) / other.unit.move_interval;
+            prediction.positions[t] = !steps || other.path.empty() ? other.unit.position :
+                other.path[std::min<std::size_t>(steps, other.path.size()) - 1];
         }
         const int reach = horizon + std::max(unit_side(state.unit), unit_side(other.unit));
         if (std::any_of(prediction.positions.begin(), prediction.positions.end(), [&](Point p) {
@@ -1329,7 +1337,7 @@ bool Squad::reserve_passage(UnitState& state, const Graph& terrain) {
         });
         if (next->first != state.unit.id) return -1;
         waiters.erase(next);
-        reservations_.emplace(gate, Reservation{state.unit.id, tick_ + 4u * side + 8, entrance_point, to});
+        reservations_.emplace(gate, Reservation{state.unit.id, tick_ + (4u * side + 8) * state.unit.move_interval, entrance_point, to});
         return 1;
     };
     for (std::size_t i = 0; i < std::min(state.path.size(), std::size_t(2 * side + 2)); ++i) {
@@ -1351,6 +1359,24 @@ bool Squad::has_pending_repairs() const noexcept {
 
 bool Squad::has_pending_work() const noexcept {
     return !pending_plans_.empty() || has_pending_repairs();
+}
+
+bool Squad::set_unit_move_interval(std::int32_t id, int ticks) {
+    if (ticks < 1 || ticks > 4) return false;
+    const auto state = std::lower_bound(units_.begin(), units_.end(), id,
+        [](const UnitState& unit, std::int32_t key) { return unit.unit.id < key; });
+    if (state == units_.end() || state->unit.id != id) return false;
+    if (state->unit.move_interval != ticks) {
+        state->unit.move_interval = ticks;
+        state->next_move_tick = 0;
+        idle_steps_ = 0;
+        for (auto& entry : reservations_) {
+            if (entry.second.owner == id) {
+                entry.second.expires = tick_ + (4u * unit_side(state->unit) + 8) * ticks;
+            }
+        }
+    }
+    return true;
 }
 
 void Squad::set_avoidance(RtsAvoidance avoidance) {
@@ -1394,6 +1420,11 @@ bool Squad::coordinated_step() {
         const auto& unit = state.unit;
         const auto& terrain = static_graph(unit);
         const auto position = grid.id(unit.position);
+        if (tick_ < state.next_move_tick) {
+            requests.push_back({&terrain, position, position, position, unit_side(unit), occupancy_group(unit.layer), false});
+            next.push_back(position);
+            continue;
+        }
         if (state.goal && position != grid.id(*state.goal)) {
             if (hierarchical() && state.path.empty()) refine(state, terrain);
             if (hierarchical() && options_.incremental_hierarchy && !prefetched && !state.path.empty() &&
@@ -1462,6 +1493,7 @@ bool Squad::coordinated_step() {
         if (next[i] == requests[i].position) continue;
         auto& state = units_[i];
         state.unit.position = grid.point(next[i]);
+        state.next_move_tick = tick_ + state.unit.move_interval;
         mark_occupancy(state.unit, true);
         if (!state.path.empty() && grid.id(state.path.front()) == next[i]) state.path.erase(state.path.begin());
         repairs_.erase(state.unit.id);
@@ -1565,6 +1597,7 @@ bool Squad::try_push(std::size_t index, const std::vector<Point>& previous) {
     });
     if (advance) {
         mover.unit.position = next;
+        mover.next_move_tick = tick_ + unit.move_interval;
         mover.path.erase(mover.path.begin());
     }
     mark_occupancy(blocker.unit, true);
@@ -1823,7 +1856,8 @@ void Squad::step() {
         const auto index = options_.incremental_hierarchy || options_.shared_unit_occupancy ? (i + tick_) % units_.size() : i;
         auto& state = units_[index];
         auto& unit = state.unit;
-        if (state.pushed_by || !state.goal || grid.id(unit.position) == grid.id(*state.goal)) continue;
+        if (tick_ < state.next_move_tick || state.pushed_by || !state.goal ||
+            grid.id(unit.position) == grid.id(*state.goal)) continue;
         const auto graph = measured(state, tick_, options_.profile_timeline, "RtsMap::occupancy_view", [&] {
             return movement_graph(state);
         });
@@ -1879,6 +1913,7 @@ void Squad::step() {
             if (!clear) continue;
             mark_occupancy(unit, false);
             unit.position = state.path.front();
+            state.next_move_tick = tick_ + unit.move_interval;
             mark_occupancy(unit, true);
             repairs_.erase(unit.id);
             state.path.erase(state.path.begin());
@@ -1916,6 +1951,7 @@ std::uint64_t Squad::state_hash() const noexcept {
         const auto& unit = state.unit;
         hash.add(unit.id); hash.add(cell(unit.position)); hash.add(static_cast<unsigned>(unit.layer));
         hash.add(unit.radius); hash.add(unit.footprint_side);
+        hash.add(unit.move_interval); hash.add(state.next_move_tick);
         hash.add(state.goal ? cell(*state.goal) : no_cell);
         hash.add(state.target ? cell(*state.target) : no_cell);
         hash.add(state.next_waypoint); hash.add(state.segment_blocked); hash.add(state.direct_segments);

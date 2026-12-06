@@ -17,7 +17,7 @@ struct Action {
     std::vector<std::int32_t> units;
 };
 
-constexpr int version = 13;
+constexpr int version = 14;
 constexpr int max_players = 4;
 constexpr auto frame_interval = std::chrono::milliseconds(100);
 
@@ -92,7 +92,7 @@ struct LockstepRoom::State {
         }
         if (kind == 1) return x >= 0 && x < width * height && (y == 0 || y == 1);
         if (kind == 2) return x >= 0 && x < width * height && y >= 0 && y <= 15;
-        if (kind == 3) return x >= 1 && x <= units && owns(x) && y >= 1 && y <= 7;
+        if (kind == 3 || kind == 8) return x >= 1 && x <= units && owns(x) && y >= 1 && y <= (kind == 8 ? 4 : 7);
         if (seat != 0 || x != 0) return false;
         return (kind == 4 && y >= 0 && y <= 4) || (kind == 5 && y >= 0 && y <= 5);
     }
