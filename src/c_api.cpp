@@ -370,6 +370,17 @@ size_t pl_squad_size(const pl_squad* squad) { return squad ? squad->value.units(
 int pl_squad_unit_move_interval(const pl_squad* squad, size_t index) {
     return index < pl_squad_size(squad) ? squad->value.units()[index].unit.move_interval : 0;
 }
+int pl_squad_set_unit_move_speed(pl_squad* squad, int32_t unit_id, int32_t steps) {
+    return guarded(0, [&] {
+        if (!checked(squad).value.set_unit_move_speed(unit_id, steps)) {
+            throw std::invalid_argument("Move speed must be 1-4 steps for a known unit");
+        }
+        return 1;
+    });
+}
+int pl_squad_unit_move_speed(const pl_squad* squad, size_t index) {
+    return index < pl_squad_size(squad) ? squad->value.units()[index].unit.move_speed : 0;
+}
 int pl_squad_unit_at(const pl_squad* squad, size_t index, pl_unit_state* state) {
     if (!state || index >= pl_squad_size(squad)) return 0;
     const auto& source = squad->value.units()[index];

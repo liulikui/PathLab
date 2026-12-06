@@ -358,6 +358,7 @@ struct Unit {
     int radius = 0;
     int footprint_side = 0;
     int move_interval = 1; // Simulation ticks per self-propelled grid step (1-4).
+    int move_speed = 1; // Self-propelled grid steps per eligible tick (1-4).
 };
 
 struct UnitState {
@@ -391,8 +392,11 @@ public:
     std::vector<std::int32_t> place_units(Point target, std::int32_t anchor,
                                           const std::vector<std::int32_t>& selected_ids, bool duplicate = false);
     void step();
+    // Reports intermediate positions for multi-step ticks. Times are in twelfths.
+    void step(const std::function<void(unsigned)>& on_substep);
     bool set_unit_footprint(std::int32_t id, int side);
     bool set_unit_move_interval(std::int32_t id, int ticks);
+    bool set_unit_move_speed(std::int32_t id, int steps);
     void set_movement_rule(RtsMovement movement);
     void set_avoidance(RtsAvoidance avoidance);
     std::uint64_t tick() const noexcept { return tick_; }
@@ -415,7 +419,8 @@ private:
     bool occupied_cell(Layer layer, Cell cell) const noexcept;
     void mark_occupancy(const Unit& unit, bool occupied);
     bool try_push(std::size_t index, const std::vector<Point>& previous);
-    bool coordinated_step();
+    bool coordinated_step(unsigned phase, bool& prefetched);
+    bool sequential_step(unsigned phase, bool& prefetched);
     void schedule_plan(const std::vector<std::int32_t>& selected_ids);
     void reset_route(UnitState& state);
     bool staged_planning() const noexcept;

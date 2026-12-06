@@ -168,6 +168,10 @@ int pl_squad_set_unit_footprint(pl_squad* squad, int32_t unit_id, int32_t side);
 int pl_squad_set_unit_move_interval(pl_squad* squad, int32_t unit_id, int32_t ticks);
 /* Returns 0 for an invalid squad or unit index. */
 int pl_squad_unit_move_interval(const pl_squad* squad, size_t index);
+/* Sets self-propelled grid steps per eligible tick (1-4). */
+int pl_squad_set_unit_move_speed(pl_squad* squad, int32_t unit_id, int32_t steps);
+/* Returns 0 for an invalid squad or unit index. */
+int pl_squad_unit_move_speed(const pl_squad* squad, size_t index);
 int pl_squad_step(pl_squad* squad);
 int pl_squad_set_movement_rule(pl_squad* squad, pl_rts_movement movement);
 int pl_squad_set_avoidance(pl_squad* squad, pl_rts_avoidance avoidance);

@@ -516,6 +516,70 @@ void rts_move_interval_test() {
     }
 }
 
+void rts_move_speed_test() {
+    const RtsMap map(128, 128);
+    const std::vector<Unit> units{{1, {10, 10}}, {2, {10, 24}}, {3, {10, 38}}, {4, {10, 52}}};
+    for (const auto rule : {RtsMovement::avoid, RtsMovement::sc2_push, RtsMovement::pibt,
+                            RtsMovement::lacam, RtsMovement::reservation}) {
+        RtsOptions options;
+        options.movement = rule;
+        options.shared_unit_occupancy = true;
+        Squad squad(map, units, options), replay(map, units, options);
+        for (auto* current : {&squad, &replay}) {
+            require(!current->set_unit_move_speed(2, 5) && !current->set_unit_move_speed(9, 2),
+                    "Invalid RTS movement multiplier was accepted");
+            for (const auto& unit : units) {
+                require(current->set_unit_move_speed(unit.id, unit.id), "Could not set movement multiplier");
+                current->command({50, unit.position.y}, {unit.id});
+            }
+        }
+        for (int tick = 1; tick <= 4; ++tick) {
+            std::array<int, 4> x;
+            for (std::size_t i = 0; i < x.size(); ++i) x[i] = squad.units()[i].unit.position.x;
+            auto check_substep = [&](unsigned) {
+                for (std::size_t i = 0; i < x.size(); ++i) {
+                    const auto next = squad.units()[i].unit.position.x;
+                    require(next == x[i] || next == x[i] + 1, "A movement substep skipped a grid cell");
+                    x[i] = next;
+                }
+            };
+            squad.step(check_substep);
+            check_substep(12);
+            replay.step();
+            for (std::size_t i = 0; i < units.size(); ++i) {
+                require(x[i] == 10 + tick * units[i].id, "Unit did not move at the requested multiplier");
+            }
+            require(squad.state_hash() == replay.state_hash(), "Observing speed substeps changed the simulation");
+        }
+    }
+
+    RtsMap corner(128, 128);
+    for (int y = 0; y < 20; ++y) corner.set_tile({16, y}, {0, false, true, false});
+    RtsOptions options;
+    options.shared_unit_occupancy = true;
+    Squad squad(corner, {{1, {11, 16}, Layer::ground, 0, 3, 1, 4},
+                         {2, {17, 23}, Layer::ground, 0, 3}}, options);
+    const auto terrain = corner.graph(Layer::ground, 0, {}, 3);
+    squad.command({22, 16}, {1});
+    auto previous = squad.units().front().unit.position;
+    const auto check_corner = [&](unsigned) {
+        const auto now = squad.units().front().unit.position;
+        const auto from = terrain->id(previous), to = terrain->id(now);
+        const auto edges = terrain->neighbors(from);
+        require(from == to || std::any_of(edges.begin(), edges.end(), [to](Edge edge) { return edge.cell == to; }),
+                "Fast unit skipped a corner or crossed blocked terrain");
+        const auto other = squad.units().back().unit.position;
+        require(std::abs(now.x - other.x) >= 3 || std::abs(now.y - other.y) >= 3,
+                "Fast unit overlapped a stationary unit between simulation frames");
+        previous = now;
+    };
+    for (int i = 0; i < 30 && (previous.x != 22 || previous.y != 16); ++i) {
+        squad.step(check_corner);
+        check_corner(12);
+    }
+    require(previous.x == 22 && previous.y == 16, "Fast unit failed to navigate the obstructed corner");
+}
+
 void large_grid_crossing_repair_test() {
     const RtsMap map(2048, 2048);
     RtsOptions options;
@@ -1145,6 +1209,7 @@ int pathlab_test_cpp(bool full, std::ostream& output) {
         rts_coordinated_movement_tests();
         rts_placement_test();
         rts_move_interval_test();
+        rts_move_speed_test();
         large_grid_crossing_repair_test();
         collision_tests();
         group_move_test();

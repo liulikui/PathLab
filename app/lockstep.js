@@ -1,7 +1,7 @@
 import { MapGrid, TileMap } from './map-model.js';
 import { encodeRtsScenario, rtsAlgorithmIds, spaceIds } from './native.js';
 
-const protocol = 15;
+const protocol = 16;
 
 async function post(path, body, binary = false, keepalive = false) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-PathLab': '1' }, body, keepalive });
@@ -84,8 +84,8 @@ export function decodeRoomMap(buffer) {
   const movement = encodedAlgorithm === 'sc2-legacy' ? 1 : encodedMovement;
   const avoidance = cursor < values.length ? read(0, 5) : 0;
   const encodedSpace = cursor < values.length ? spaceIds[read(0, spaceIds.length - 1)] : 'auto';
-  const hasIntervals = cursor < values.length;
-  for (const unit of units) unit.moveInterval = hasIntervals ? read(1, 4) : 1;
+  const hasSpeeds = cursor < values.length;
+  for (const unit of units) unit.moveSpeed = hasSpeeds ? read(1, 4) : 1;
   const space = encodedSpace === 'auto' && legacySpace ? encodedAlgorithm : encodedSpace;
   if (space !== 'auto' && (settings.sector < 32 || settings.sector % 2)) {
     throw Error('联机分区边长需为 32–64 的偶数');

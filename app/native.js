@@ -38,12 +38,12 @@ export function simulateAvoidanceNative(grid, movement, agents, algorithm, setti
 
 export function encodeRtsScenario({ grid, goal, rts, buildings, units, algorithm, movement, avoidance = 0, settings, space = 'auto' }) {
   const header = [grid.width, grid.height, ...xyz(goal)].join(' ');
-  const intervals = units.map(unit => unit.moveInterval ?? 1);
+  const speeds = units.map(unit => unit.moveSpeed ?? 1);
   const tail = [
     buildings.length, ...buildings, units.length,
     ...units.flatMap(unit => [...xyz(unit.position), Number(unit.layer === 'air'), unit.side]),
     rtsAlgorithmIds.indexOf(algorithm), ...hierarchyFields(settings), settings.trace, movement, avoidance, spaceIds.indexOf(space),
-    ...(intervals.some(value => value !== 1) ? intervals : []),
+    ...(speeds.some(value => value !== 1) ? speeds : []),
   ].join(' ');
   return new Blob([header, ' ', rts.flags, ' ', tail], { type: 'application/octet-stream' });
 }

@@ -569,16 +569,16 @@ function updateUnitControls(squad) {
   if (!rts) return;
   const field = $('footprint-unit');
   const units = squad?.units ?? [];
-  const speed = $('unit-move-interval');
-  let interval;
+  const speed = $('unit-move-speed');
+  let commonSpeed;
   for (const id of selected) {
     const unit = units[id - 1];
     if (!unit || (network?.started && !ownsNetworkUnit(network, id))) continue;
-    const value = unit.moveInterval ?? 1;
-    interval = interval === undefined || interval === value ? value : '';
+    const value = unit.moveSpeed ?? 1;
+    commonSpeed = commonSpeed === undefined || commonSpeed === value ? value : '';
   }
-  speed.value = interval ?? '';
-  speed.disabled = working || interval === undefined || Boolean(network && !network.started);
+  speed.value = commonSpeed ?? '';
+  speed.disabled = working || commonSpeed === undefined || Boolean(network && !network.started);
   if (field.options.length !== units.length + 1) {
     const old = field.value;
     field.replaceChildren(new Option('新编组默认值', '0'), ...units.map(unit => new Option('单位 ' + unit.id, unit.id)));
@@ -743,7 +743,7 @@ function makeScenario() {
     }
   }
   return { ...terrain, rts: { flags: rts.flags.slice() }, buildings: [...buildings],
-    units: units.map(unit => ({ ...unit, moveInterval: terrain.moveIntervals?.get(unit.id) ?? unit.moveInterval ?? 1 })),
+    units: units.map(unit => ({ ...unit, moveSpeed: terrain.moveSpeeds?.get(unit.id) ?? unit.moveSpeed ?? 1 })),
     edits: [], moves: [], changes: [], algorithm, space: rtsSpace, movement: Number($('movement-rule').value),
     avoidance: Number($('avoidance-rule').value), settings: { ...settings() } };
 }
@@ -761,12 +761,38 @@ function visualSquad(squad = currentSquad()) {
   const progress = rtsPlayback.cursor - frame;
   if (progress <= 0 || next?.tick !== squad.tick + 1) return squad;
   const relocated = next.relocated && new Set(next.relocated);
+  const time = progress * 12;
+  const motion = next.substeps ?? emptyPath;
+  let segment = 0;
+  while (segment < motion.length && motion[segment][0] <= time) segment++;
+  const before = motion[segment - 1], after = motion[segment];
+  const startTime = before?.[0] ?? 0, endTime = after?.[0] ?? 12;
+  const fraction = (time - startTime) / (endTime - startTime);
   return { ...squad, units: squad.units.map((unit, index) => {
     if (relocated?.has(unit.id)) return unit;
     const p = unit.position, { position: to, path, goal, side, pushedBy } = next.units[index];
-    const moving = p.x !== to.x || p.y !== to.y;
-    return { ...unit, side, goal, pushedBy, path: moving ? [to, ...path] : path,
-      visualPosition: { x: p.x + (to.x - p.x) * progress, y: p.y + (to.y - p.y) * progress } };
+    const a = before?.[1][index], b = after?.[1][index];
+    const x = a?.[0] ?? p.x, y = a?.[1] ?? p.y;
+    const nextX = b?.[0] ?? to.x, nextY = b?.[1] ?? to.y;
+    let visiblePath = path;
+    if (motion.length) {
+      const remaining = [];
+      let previousX = x, previousY = y;
+      for (let i = segment; i <= motion.length; ++i) {
+        const point = motion[i]?.[1][index];
+        const wx = point?.[0] ?? to.x, wy = point?.[1] ?? to.y;
+        if (previousX !== wx || previousY !== wy) {
+          remaining.push({ x: wx, y: wy, z: 0 });
+          previousX = wx;
+          previousY = wy;
+        }
+      }
+      if (remaining.length) visiblePath = [...remaining, ...path];
+    } else if (p.x !== to.x || p.y !== to.y) {
+      visiblePath = [to, ...path];
+    }
+    return { ...unit, side, goal, pushedBy, path: visiblePath,
+      visualPosition: { x: x + (nextX - x) * fraction, y: y + (nextY - y) * fraction } };
   }) };
 }
 
@@ -889,6 +915,7 @@ function appendLivePacket(live, packet) {
     const previous = live.frames.at(-1);
     if (snapshot.tick === previous?.tick) {
       if (previous.relocated) snapshot.relocated = [...new Set([...previous.relocated, ...(snapshot.relocated ?? [])])];
+      snapshot.substeps ??= previous.substeps;
       live.frames[live.frames.length - 1] = snapshot;
     } else live.frames.push(snapshot);
   }
@@ -1049,7 +1076,7 @@ async function applyRtsActions(actions) {
     rtsHistory = false;
     if (placement && !packet.rejected.length) {
       terrain.manualUnits = packet.frames[0].units.map(rosterUnit);
-      terrain.moveIntervals = undefined;
+      terrain.moveSpeeds = undefined;
       $('unit-type').value = 'manual';
       if (packet.copies?.length) {
         selected.clear();
@@ -1099,8 +1126,8 @@ function recordActions(live, packet, actions) {
     else if (action.type === 4) scenario.movement = action.value;
     else if (action.type === 5) scenario.avoidance = action.value;
     else if (action.type === 8) {
-      terrain.moveIntervals ??= new Map();
-      terrain.moveIntervals.set(action.id, action.value);
+      terrain.moveSpeeds ??= new Map();
+      terrain.moveSpeeds.set(action.id, action.value);
     }
   }
   if (actions.length) {
@@ -1539,8 +1566,8 @@ function unitToPlace(position) {
   return { position, side: Number($('placement-side').value), layer: $('placement-layer').value };
 }
 
-function rosterUnit({ id, position, side, layer, moveInterval = 1 }) {
-  return { id, position, side, layer, moveInterval };
+function rosterUnit({ id, position, side, layer, moveSpeed = 1 }) {
+  return { id, position, side, layer, moveSpeed };
 }
 
 function remapControlGroups(groups, roster) {
@@ -1571,7 +1598,7 @@ function editManualRoster(point, sideChange) {
   const roster = sideChange ? units : edited ? [...other, edited] : other;
   if (!edited && hit) terrain.controlGroups = remapControlGroups(terrain.controlGroups, roster);
   terrain.manualUnits = roster.map((unit, index) => ({ ...unit, id: index + 1 }));
-  terrain.moveIntervals = undefined;
+  terrain.moveSpeeds = undefined;
   $('unit-type').value = 'manual';
   terrain.buildings = buildings;
   if (!sideChange) {
@@ -1804,7 +1831,7 @@ $('unit-type').onchange = () => {
   if (type === 'heavy') footprints.rts = 3;
   selected.clear();
   terrain.controlGroups = undefined;
-  terrain.moveIntervals = undefined;
+  terrain.moveSpeeds = undefined;
   savingControlGroup = false;
   invalidate();
   setRosterBrush(type === 'manual' ? 'place' : 'select');
@@ -1841,7 +1868,7 @@ $('save-control-group').onclick = () => {
   savingControlGroup = !savingControlGroup;
   refreshControlGroups();
 };
-$('unit-move-interval').onchange = async event => {
+$('unit-move-speed').onchange = async event => {
   const value = Number(event.target.value);
   const actions = currentSquad().units.filter(unit => selected.has(unit.id) &&
     (!network?.started || ownsNetworkUnit(network, unit.id))).map(unit => ({ type: 8, id: unit.id, value }));
@@ -1908,7 +1935,7 @@ $('clear').onclick = () => {
   if (mode === '2d') updateMapSize(terrain.grid.width, terrain.grid.height, false);
   else if (mode === 'rts') {
     worlds.set('rts', { ...resizeTerrain(terrain, terrain.grid.width, terrain.grid.height, false),
-      manualUnits: terrain.manualUnits, moveIntervals: terrain.moveIntervals,
+      manualUnits: terrain.manualUnits, moveSpeeds: terrain.moveSpeeds,
       controlGroups: terrain.controlGroups, view: terrain.view });
     switchWorld('rts');
   }
@@ -1937,10 +1964,10 @@ $('rts-size').onsubmit = event => {
     canPlaceUnit(resized.grid, resized.rts, resized.buildings, unit, []));
   const manual = $('unit-type').value === 'manual';
   const manualUnits = roster.map((unit, index) => ({ ...unit, id: index + 1,
-    moveInterval: (manual ? terrain.moveIntervals?.get(unit.id) : undefined) ?? unit.moveInterval }));
+    moveSpeed: (manual ? terrain.moveSpeeds?.get(unit.id) : undefined) ?? unit.moveSpeed }));
   const controlGroups = manual ? remapControlGroups(terrain.controlGroups, roster) : terrain.controlGroups;
   worlds.set('rts', { ...resized, manualUnits, controlGroups,
-    moveIntervals: manual ? undefined : terrain.moveIntervals, view: {} });
+    moveSpeeds: manual ? undefined : terrain.moveSpeeds, view: {} });
   switchWorld('rts');
 };
 $('random-map').onsubmit = event => {

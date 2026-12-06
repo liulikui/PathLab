@@ -34,6 +34,13 @@ struct StateHash {
 
 constexpr Cell large_repair_map = 512 * 512;
 constexpr std::uint64_t repair_work_per_tick = 512;
+// Twelve is divisible by all four speeds, so matching movement phases share a collision pass.
+constexpr unsigned movement_phases[] = {0, 1, 1 | 1 << 6, 1 | 1 << 4 | 1 << 8, 1 | 1 << 3 | 1 << 6 | 1 << 9};
+
+bool movement_due(const UnitState& state, std::uint64_t tick, unsigned phase) {
+    return (movement_phases[state.unit.move_speed] & (1u << phase)) &&
+        (tick >= state.next_move_tick || state.next_move_tick - tick == unsigned(state.unit.move_interval));
+}
 
 void check_profile(Layer layer, int radius) {
     if ((layer != Layer::ground && layer != Layer::air) || radius < 0 || radius > 8) {
@@ -661,6 +668,9 @@ Squad::Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& optio
     for (const auto unit : units) {
         if (unit.move_interval < 1 || unit.move_interval > 4) {
             throw std::invalid_argument("RTS move interval must be 1-4 ticks");
+        }
+        if (unit.move_speed < 1 || unit.move_speed > 4) {
+            throw std::invalid_argument("RTS move speed must be 1-4 steps");
         }
         const auto [entry, inserted] = spawn_graphs.try_emplace({unit.layer, unit_side(unit)});
         if (inserted) entry->second = map_.graph(unit.layer, unit.radius, {}, unit_side(unit));
@@ -1412,6 +1422,15 @@ bool Squad::set_unit_move_interval(std::int32_t id, int ticks) {
     return true;
 }
 
+bool Squad::set_unit_move_speed(std::int32_t id, int steps) {
+    if (steps < 1 || steps > 4) return false;
+    const auto state = std::lower_bound(units_.begin(), units_.end(), id,
+        [](const UnitState& unit, std::int32_t key) { return unit.unit.id < key; });
+    if (state == units_.end() || state->unit.id != id) return false;
+    state->unit.move_speed = steps;
+    return true;
+}
+
 void Squad::set_avoidance(RtsAvoidance avoidance) {
     if (avoidance < RtsAvoidance::adaptive || avoidance > RtsAvoidance::cooperative) {
         throw std::invalid_argument("Unknown RTS avoidance strategy");
@@ -1441,19 +1460,18 @@ void Squad::set_movement_rule(RtsMovement movement) {
     if (!active.empty()) schedule_plan(active);
 }
 
-bool Squad::coordinated_step() {
+bool Squad::coordinated_step(unsigned phase, bool& prefetched) {
     const auto& grid = map_.grid();
     std::vector<detail::MotionRequest> requests;
     std::vector<Cell> next;
     requests.reserve(units_.size());
     next.reserve(units_.size());
-    bool prefetched = false;
     for (auto& state : units_) {
         state.pushed_by.reset();
         const auto& unit = state.unit;
         const auto& terrain = static_graph(unit);
         const auto position = grid.id(unit.position);
-        if (tick_ < state.next_move_tick) {
+        if (!movement_due(state, tick_, phase)) {
             requests.push_back({&terrain, position, position, position, unit_side(unit), occupancy_group(unit.layer), false});
             next.push_back(position);
             continue;
@@ -1469,7 +1487,7 @@ bool Squad::coordinated_step() {
                 const auto prefix = std::min<std::size_t>(state.path.size(), 5);
                 const auto rejoin = prefix ? state.path[prefix - 1] : *state.goal;
                 const auto budget = std::min<std::uint64_t>(128, repair_work_);
-                if (budget && grid.estimate(position, grid.id(rejoin)) <= 140) {
+                if (!phase && budget && grid.estimate(position, grid.id(rejoin)) <= 140) {
                     auto repair = measured(state, tick_, options_.profile_timeline, "movement / rejoin stage", [&] {
                         auto shortcut = straight_stage(terrain, unit.position, rejoin);
                         if (shortcut.status == SearchStatus::found) return shortcut;
@@ -1827,7 +1845,9 @@ void Squad::prefetch_segment(UnitState& state, const Graph& terrain) {
     state.path.insert(state.path.end(), segment.path.begin() + 1, segment.path.end());
 }
 
-void Squad::step() {
+void Squad::step() { step({}); }
+
+void Squad::step(const std::function<void(unsigned)>& on_substep) {
     ++tick_;
     repair_work_ = repair_work_per_tick;
     shortcut_checks_ = detail::portal_ray_budget;
@@ -1848,11 +1868,6 @@ void Squad::step() {
         const std::vector<std::int32_t> batch(pending_plans_.begin(), end);
         pending_plans_.erase(pending_plans_.begin(), end);
         plan(batch);
-    }
-    if (options_.movement >= RtsMovement::pibt) {
-        if (coordinated_step()) idle_steps_ = 0;
-        else if (idle_steps_ < 4 && !has_pending_work() && ++idle_steps_ == 4) recover_formation();
-        return;
     }
     const auto& grid = map_.grid();
     for (auto it = passage_waiters_.begin(); it != passage_waiters_.end();) {
@@ -1876,8 +1891,29 @@ void Squad::step() {
             grid.id(owner->unit.position) == grid.id(*owner->goal) || cleared()) it = reservations_.erase(it);
         else ++it;
     }
+    unsigned phases = 1;
+    for (const auto& state : units_) {
+        if (state.unit.move_speed > 1 && state.goal && !detail::same_position(state.unit.position, *state.goal))
+            phases |= movement_phases[state.unit.move_speed];
+    }
+    const bool coordinated = options_.movement >= RtsMovement::pibt;
+    bool moved = false, prefetched = false;
+    for (unsigned phase = 0; phases; ++phase) {
+        const unsigned bit = 1u << phase;
+        if (!(phases & bit)) continue;
+        if (phase && on_substep) on_substep(phase);
+        moved |= coordinated ? coordinated_step(phase, prefetched) : sequential_step(phase, prefetched);
+        phases &= ~bit;
+    }
+    if (options_.shared_unit_occupancy || coordinated) {
+        if (moved) idle_steps_ = 0;
+        else if (idle_steps_ < 4 && !has_pending_work() && ++idle_steps_ == 4) recover_formation();
+    }
+}
+
+bool Squad::sequential_step(unsigned phase, bool& prefetched) {
+    const auto& grid = map_.grid();
     bool moved = false;
-    bool prefetched = false;
     std::vector<Point> previous;
     const bool pushing = options_.movement == RtsMovement::sc2_push;
     if (options_.shared_unit_occupancy || pushing) {
@@ -1891,7 +1927,7 @@ void Squad::step() {
         const auto index = options_.incremental_hierarchy || options_.shared_unit_occupancy ? (i + tick_) % units_.size() : i;
         auto& state = units_[index];
         auto& unit = state.unit;
-        if (tick_ < state.next_move_tick || state.pushed_by || !state.goal ||
+        if (!movement_due(state, tick_, phase) || state.pushed_by || !state.goal ||
             grid.id(unit.position) == grid.id(*state.goal)) continue;
         const auto graph = measured(state, tick_, options_.profile_timeline, "RtsMap::occupancy_view", [&] {
             return movement_graph(state);
@@ -1927,6 +1963,7 @@ void Squad::step() {
                 repair_grid_path(state, graph);
                 if (state.path.empty() || !permits(graph, unit.position, state.path.front())) continue;
             } else {
+                if (phase) continue;
                 state.waypoints.clear();
                 state.next_waypoint = 0;
                 auto route = measured(state, tick_, options_.profile_timeline, algorithm_name(options_.algorithm), [&] {
@@ -1960,10 +1997,7 @@ void Squad::step() {
             }
         }
     }
-    if (options_.shared_unit_occupancy) {
-        if (moved) idle_steps_ = 0;
-        else if (idle_steps_ < 4 && !has_pending_work() && ++idle_steps_ == 4) recover_formation();
-    }
+    return moved;
 }
 
 void Squad::clear_profile_timeline() noexcept {
@@ -1987,6 +2021,7 @@ std::uint64_t Squad::state_hash() const noexcept {
         hash.add(unit.id); hash.add(cell(unit.position)); hash.add(static_cast<unsigned>(unit.layer));
         hash.add(unit.radius); hash.add(unit.footprint_side);
         hash.add(unit.move_interval); hash.add(state.next_move_tick);
+        hash.add(unit.move_speed);
         hash.add(state.goal ? cell(*state.goal) : no_cell);
         hash.add(state.target ? cell(*state.target) : no_cell);
         hash.add(state.next_waypoint); hash.add(state.segment_blocked); hash.add(state.direct_segments);

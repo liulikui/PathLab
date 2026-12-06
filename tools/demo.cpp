@@ -66,7 +66,9 @@ public:
     int read(int min, int max);
     Point read_point(const Grid& grid);
     static void edit_building(RtsMap& map, const Edit& edit);
-    void json_frame(const Squad& squad, const std::vector<std::int32_t>& relocated = {});
+    using MotionSample = std::pair<unsigned, std::vector<Point>>;
+    void json_frame(const Squad& squad, const std::vector<std::int32_t>& relocated = {},
+                    const std::vector<MotionSample>& motion = {});
     void json_performance(const Squad& squad);
 
 private:
@@ -435,7 +437,8 @@ void Demo::edit_building(RtsMap& map, const Edit& edit) {
     map.set_footprint(edit.key, {p, {p.x + 1, p.y}, {p.x, p.y + 1}, {p.x + 1, p.y + 1}});
 }
 
-void Demo::json_frame(const Squad& squad, const std::vector<std::int32_t>& relocated) {
+void Demo::json_frame(const Squad& squad, const std::vector<std::int32_t>& relocated,
+                      const std::vector<MotionSample>& motion) {
     auto& json = json_buffer_;
     json = "{\"tick\":";
     append_integer(json, squad.tick());
@@ -452,9 +455,9 @@ void Demo::json_frame(const Squad& squad, const std::vector<std::int32_t>& reloc
         append_integer(json, unit.radius);
         json += ",\"side\":";
         append_integer(json, unit.footprint_side ? unit.footprint_side : unit.radius * 2 + 1);
-        if (unit.move_interval != 1) {
-            json += ",\"moveInterval\":";
-            append_integer(json, unit.move_interval);
+        if (unit.move_speed != 1) {
+            json += ",\"moveSpeed\":";
+            append_integer(json, unit.move_speed);
         }
         json += ",\"position\":";
         append_point(json, unit.position);
@@ -482,6 +485,26 @@ void Demo::json_frame(const Squad& squad, const std::vector<std::int32_t>& reloc
         for (std::size_t i = 0; i < relocated.size(); ++i) {
             if (i) json += ',';
             append_integer(json, relocated[i]);
+        }
+        json += ']';
+    }
+    if (!motion.empty()) {
+        json += ",\"substeps\":[";
+        for (std::size_t sample = 0; sample < motion.size(); ++sample) {
+            if (sample) json += ',';
+            const auto& [time, positions] = motion[sample];
+            json += '[';
+            append_integer(json, time);
+            json += ",[";
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                if (i) json += ',';
+                json += '[';
+                append_integer(json, positions[i].x);
+                json += ',';
+                append_integer(json, positions[i].y);
+                json += ']';
+            }
+            json += "]]";
         }
         json += ']';
     }
@@ -764,7 +787,7 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     }
     input >> std::ws;
     if (input.peek() != std::char_traits<char>::eof()) {
-        for (auto& unit : setup.units) unit.move_interval = io.read(1, 4);
+        for (auto& unit : setup.units) unit.move_speed = io.read(1, 4);
     }
     state_ = std::make_unique<State>(std::move(setup));
     output << "{\"frames\":[";
@@ -836,7 +859,7 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
         } else if (type == 5) {
             squad.set_avoidance(static_cast<RtsAvoidance>(value));
         } else if (type == 8) {
-            if (!squad.set_unit_move_interval(id, value)) rejected.push_back(i);
+            if (!squad.set_unit_move_speed(id, value)) rejected.push_back(i);
         } else if (type == 2 ? !Demo::change_rts_tile(*map, squad, id, value) : !squad.set_unit_footprint(id, value)) {
             rejected.push_back(i);
         }
@@ -847,15 +870,22 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     bool wrote_frame = response_mode != "compact" || !state_->active();
     if (wrote_frame) io.json_frame(squad, relocated);
     std::vector<Cell> before(squad.units().size());
+    std::vector<Demo::MotionSample> motion;
+    const auto capture_motion = [&](unsigned time) {
+        auto& positions = motion.emplace_back(time, std::vector<Point>{}).second;
+        positions.reserve(squad.units().size());
+        for (const auto& state : squad.units()) positions.push_back(state.unit.position);
+    };
     for (int i = 0; i < steps && (lockstep || state_->active()); ++i) {
         for (std::size_t unit = 0; unit < before.size(); ++unit) before[unit] = grid.id(squad.units()[unit].unit.position);
-        squad.step();
+        squad.step(capture_motion);
         const auto moved = !std::equal(before.begin(), before.end(), squad.units().begin(), [&](Cell cell, const auto& state) {
             return cell == grid.id(state.unit.position);
         });
         idle = moved || squad.has_pending_work() ? 0 : std::min(16u, idle + 1);
         if (wrote_frame) output << ',';
-        io.json_frame(squad);
+        io.json_frame(squad, {}, motion);
+        motion.clear();
         wrote_frame = true;
     }
     output << "],\"active\":" << (state_->active() ? "true" : "false") << ",\"rejected\":[";
