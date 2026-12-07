@@ -2,7 +2,9 @@
 
 PathLab 是一个独立的 C++17 寻路库，提供 C ABI 和 CMake 安装目标。Windows 图形版可用来编辑地图、回放搜索、模拟 RTS 编组，并运行接入示例和性能基准。界面在浏览器中打开，寻路由本机 C++ 引擎执行。
 
-[快速开始](#快速开始) · [运行截图](#运行截图) · [地图与算法](#地图与算法) · [RTS 与联机](#rts-与联机) · [接入与测试](#接入与测试) · [性能基准](#性能基准) · [论文与参考资料](#论文与参考资料)
+第一作者：**liulikui**。采用 [BSD 3-Clause 许可证](LICENSE)，分发源码或二进制时须保留包含第一作者身份的版权声明。
+
+[快速开始](#快速开始) · [运行截图](#运行截图) · [地图与算法](#地图与算法) · [RTS 与联机](#rts-与联机) · [接入与测试](#接入与测试) · [性能基准](#性能基准) · [论文与参考资料](#论文与参考资料) · [许可与署名](#许可与署名)
 
 ## 快速开始
 
@@ -441,3 +443,17 @@ node tools/bench-grid.mjs build/Release/pathlab_demo.exe 3
 
 - 《星际争霸》操作手册说明左键选取、右键下令。PathLab 沿用该 RTS 操作习惯。[官方手册操作页的镜像](https://devnonsense.com/pdf/StarCraft-manual.pdf#page=12)
 - James Anhalt 等人的 GDC 2011 分享提供了游戏导航与单位交互的背景。PathLab 以此为设计参考，推挤优先级与占格按本项目的整数碰撞模型实现。[GDC 分享](https://www.gdcvault.com/play/1014515/AI-Navigation-It-s-Not)
+
+## 许可与署名
+
+本项目采用 [BSD 3-Clause 许可证](LICENSE)，允许自由使用、修改、商业使用和分发，包括分发修改后的版本。第一作者为 **liulikui**，这一身份已写入许可证的版权声明：
+
+```text
+Copyright (c) 2026 liulikui (original author of PathLab)
+```
+
+- 分发源码时，必须保留上述完整版权声明、许可条件和免责声明，其中包括第一作者署名。
+- 分发二进制时，必须在随附文档或其他材料中完整附上上述版权声明、许可条件和免责声明。直接随包附上 `LICENSE` 即可。
+- 未经事先书面许可，不得使用版权人或贡献者的名字为衍生产品背书或宣传。
+
+`cmake --install` 会将许可证一并安装到 `<安装目录>/share/licenses/PathLab/LICENSE`（默认目录布局）。上述说明便于阅读，具体许可条件以 [LICENSE](LICENSE) 英文原文为准。
