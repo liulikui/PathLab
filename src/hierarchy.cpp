@@ -627,6 +627,21 @@ Hierarchy::~Hierarchy() = default;
 Hierarchy::Hierarchy(Hierarchy&&) noexcept = default;
 Hierarchy& Hierarchy::operator=(Hierarchy&&) noexcept = default;
 std::size_t Hierarchy::node_count() const noexcept { return impl_->nodes.size(); }
+
+Squad::NavigationMarkers Squad::navigation_markers(Layer layer, int side) const {
+    NavigationMarkers markers;
+    const auto index = indexes_.find({layer, side});
+    if (index == indexes_.end()) return markers;
+    // HAA merges the per-size HPA portal graphs. This index contains exactly
+    // the portals for this size, including the terrain-aware fallback.
+    const auto& graph = *index->second->impl_;
+    markers.nodes.assign(graph.nodes.begin(), graph.nodes.end());
+    std::sort(markers.nodes.begin(), markers.nodes.end());
+    for (const auto& crossing : graph.mma_crossings) markers.crossings.push_back(crossing.exit);
+    std::sort(markers.crossings.begin(), markers.crossings.end());
+    markers.crossings.erase(std::unique(markers.crossings.begin(), markers.crossings.end()), markers.crossings.end());
+    return markers;
+}
 std::size_t Hierarchy::edge_count() const noexcept { return impl_->arcs.size(); }
 SearchResult Hierarchy::find(Point start, Point goal, std::uint64_t budget,
                              const std::function<void(const Event&)>& on_event) const {

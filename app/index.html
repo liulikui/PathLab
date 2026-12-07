@@ -77,9 +77,11 @@
               <label id="representative-settings" hidden>区域代表点<select id="region-representative"><option value="0">靠近分区中心</option><option value="1">靠近连通区质心</option></select></label>
               <label id="crossing-settings" hidden>跨区口<select id="region-crossing"><option value="0">最靠近代表点</option><option value="1">取通行口的中位点</option></select></label>
               <label class="grid-only-setting" title="仅限制界面记录的事件数；0 表示直接显示结果">回放事件上限<input id="trace-limit" type="number" min="0" max="100000" value="25000" required></label>
-              <label class="check-setting"><input id="show-sectors" type="checkbox" checked>显示分区边界</label>
+              <label id="grid-sector-toggle" class="check-setting"><input id="show-sectors" type="checkbox" checked>显示分区边界</label>
             </div>
           </details>
+          <label id="rts-navigation-toggle" class="check-setting" hidden><input id="show-rts-navigation" type="checkbox">显示空间组织辅助信息</label>
+          <p id="rts-navigation-profile" class="hint" hidden></p>
         </div>
         <div class="side-pane" id="pane-avoidance" role="tabpanel" aria-labelledby="tab-avoidance" hidden tabindex="0">
           <section id="mapf-settings" hidden>

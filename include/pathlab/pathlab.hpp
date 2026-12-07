@@ -383,6 +383,10 @@ struct UnitState {
 
 class Squad {
 public:
+    // Row-major cells for one clearance profile. Nodes are portals (HPA/HAA)
+    // or region representatives (MMA). Crossings are MMA boundary endpoints.
+    struct NavigationMarkers { std::vector<Cell> nodes, crossings; };
+    NavigationMarkers navigation_markers(Layer layer, int side) const;
     // The map must outlive the squad. Change it only between calls.
     Squad(const RtsMap& map, std::vector<Unit> units, const RtsOptions& options = {});
     void command(Point target);

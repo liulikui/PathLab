@@ -6,7 +6,7 @@ export const colors = {
   start: '#61efbf', goal: '#ff837e', path: '#f5d17d', air: '#9ab4ff',
   ramp: '#477f68', cliff: '#385a55', building: '#95643d',
   noFly: '#68456f', blockedBoth: '#714751',
-  abstract: '#b894ea', refine: '#827049',
+  abstract: '#b894ea', refine: '#827049', portal: '#6fd7ef',
 };
 
 export function makeRenderer(canvas) {
@@ -62,7 +62,7 @@ export function makeRenderer(canvas) {
     return entry.tile;
   }
 
-  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, view, placement, networkOwners, endpointsOverlay, fitOverview }) {
+  function draw({ grid, rts, buildings, layer, marks, markRevisions, flow, path, start, goal, hover, squad, selected, showFootprint, showMotionLines, side, sectorSize, navigation, mma, view, placement, networkOwners, endpointsOverlay, fitOverview }) {
     const { width, height } = canvas.getBoundingClientRect();
     if (!width || !height) return;
     const ratio = Math.min(2, window.devicePixelRatio || 1);
@@ -223,10 +223,27 @@ export function makeRenderer(canvas) {
         if (view && (x + 1 < minX || x >= maxX || y + 1 < minY || y >= maxY)) continue;
         for (const dy of [0, 1]) for (const dx of [0, 1]) tile({ x: x + dx, y: y + dy, z: 0 }, colors.building, '#c69560');
       }
+      if (navigation) {
+        const drawMarkers = (ids, color, radius) => {
+          // Native cell IDs are sorted by row. Skip rows above the viewport.
+          let low = 0, high = ids.length;
+          while (low < high) {
+            const mid = Math.floor((low + high) / 2);
+            if (ids[mid] < minY * grid.width) low = mid + 1;
+            else high = mid;
+          }
+          for (let i = low; i < ids.length && ids[i] < maxY * grid.width; i++) {
+            const p = grid.point(ids[i]);
+            if (p.x >= minX && p.x < maxX) dot(p, color, Math.min(5, cell * radius), 1);
+          }
+        };
+        drawMarkers(navigation.nodes, mma ? colors.abstract : colors.portal, mma ? .32 : .23);
+        drawMarkers(navigation.crossings, colors.portal, .23);
+      }
     }
     if (view && rts) {
       const state = [grid, grid.revision, rts, rts.revision, buildings,
-        width, height, ratio, originX, originY, cell, sectorSize];
+        width, height, ratio, originX, originY, cell, sectorSize, navigation, mma];
       if (!backdropState || state.some((value, index) => value !== backdropState[index])) {
         if (backdrop.width !== canvas.width) backdrop.width = canvas.width;
         if (backdrop.height !== canvas.height) backdrop.height = canvas.height;

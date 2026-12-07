@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -47,6 +48,27 @@ void append_point(std::string& json, Point point) {
     json += ",\"z\":";
     append_integer(json, point.z);
     json += '}';
+}
+
+void json_navigation(std::ostream& output, const Squad& squad) {
+    output << ",\"navigation\":{";
+    bool first = true;
+    std::set<std::pair<Layer, int>> profiles;
+    for (const auto& state : squad.units()) {
+        const auto& unit = state.unit;
+        const int side = unit.footprint_side ? unit.footprint_side : 2 * unit.radius + 1;
+        if (!profiles.emplace(unit.layer, side).second) continue;
+        const auto markers = squad.navigation_markers(unit.layer, side);
+        if (markers.nodes.empty()) continue;
+        if (!first) output << ',';
+        first = false;
+        output << '"' << (unit.layer == Layer::air ? "air" : "ground") << side << "\":{\"nodes\":[";
+        for (std::size_t i = 0; i < markers.nodes.size(); ++i) output << (i ? "," : "") << markers.nodes[i];
+        output << "],\"crossings\":[";
+        for (std::size_t i = 0; i < markers.crossings.size(); ++i) output << (i ? "," : "") << markers.crossings[i];
+        output << "]}";
+    }
+    output << '}';
 }
 
 class Demo {
@@ -793,6 +815,7 @@ RtsSession::RtsSession(std::istream& input, std::ostream& output) {
     output << "{\"frames\":[";
     io.json_frame(state_->squad);
     output << "],\"performance\":[],\"active\":false,\"rejected\":[],\"hash\":\"" << state_->hash() << '"';
+    json_navigation(output, state_->squad);
     json_memory(output);
     output << '}';
 }
@@ -894,6 +917,8 @@ void RtsSession::advance(std::istream& input, std::ostream& output, bool lockste
     for (std::size_t i = 0; i < copies.size(); ++i) output << (i ? "," : "") << copies[i];
     output << "],\"performance\":";
     io.json_performance(squad);
+    if (map->revision() != revision || std::any_of(actions.begin(), actions.end(),
+            [](const auto& action) { return action.type == 3; })) json_navigation(output, squad);
     json_memory(output);
     if (lockstep) output << ",\"hash\":\"" << state_->hash() << "\"";
     output << '}';

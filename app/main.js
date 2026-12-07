@@ -136,6 +136,8 @@ function settings() {
 
 function refreshParameters(populate = true) {
   const visible = mode !== '3d' && hierarchical();
+  $('grid-sector-toggle').hidden = mode === 'rts';
+  $('rts-navigation-toggle').hidden = mode !== 'rts' || !visible;
   $('hierarchy-settings').hidden = !visible || Boolean(avoidanceView);
   if (!visible) return;
   const options = settings();
@@ -297,6 +299,11 @@ function refreshControls() {
     else entries.push(['待探索', colors.discover], ['已扩展', colors.expand]);
     entries.push(['最终路径', colors.path]);
     if (algorithm === 'jps') entries.push(['扫描格', colors.scan], ['跳点', colors.jump]);
+  }
+  if (rts && hierarchical() && $('show-rts-navigation').checked) {
+    entries.push(['分区边界', '#91b0bb']);
+    if (effectiveSpace() === 'mma') entries.push(['连通区代表点', colors.abstract], ['跨区口', colors.portal]);
+    else entries.push(['门户点', colors.portal]);
   }
   $('legend').replaceChildren(...entries.map(([label, color]) => {
     const li = document.createElement('li');
@@ -641,6 +648,15 @@ function paintView() {
   const display = avoidanceView ?? terrain;
   const buildings = replayView?.buildings ?? display.buildings;
   const squad = currentSquad();
+  const showNavigation = mode === 'rts' && hierarchical() && $('show-rts-navigation').checked;
+  const profile = showNavigation && (squad.units.find(unit => selected.has(unit.id)) ?? squad.units[0]);
+  const profileHint = $('rts-navigation-profile');
+  profileHint.hidden = !showNavigation;
+  if (showNavigation) {
+    const label = profile ? '当前显示' + (profile.layer === 'air' ? '飞行' : '地面') +
+      '单位 ' + profile.id + '（' + profile.side + ' × ' + profile.side + '）。选择单位可切换。' : '放置单位后显示对应的通行点。';
+    if (profileHint.textContent !== label) profileHint.textContent = label;
+  }
   const visibleSquad = visualSquad(avoidanceView ? run?.frames?.[frame] : squad);
   const goal = replayView?.goal ?? display.goal;
   const endpointsOverlay = mode === '2d' && !avoidanceView;
@@ -662,7 +678,9 @@ function paintView() {
     showFootprint: Boolean(avoidanceView) || $('show-footprint').checked,
     showMotionLines: Boolean(avoidanceView) || $('show-motion-lines').checked,
     view: mode !== '3d' ? display.view : null,
-    sectorSize: !avoidanceView && hierarchical() && settings().show ? settings().sector : 0,
+    sectorSize: !avoidanceView && hierarchical() && (mode === 'rts' ? showNavigation : settings().show) ? settings().sector : 0,
+    navigation: profile ? (squad.navigation ?? run?.navigation)?.[profile.layer + profile.side] : null,
+    mma: effectiveSpace() === 'mma',
     flow: result?.field?.next,
     path: result?.path && frame === run.events?.length ? result.path : emptyPath,
     squad: visibleSquad, placement, endpointsOverlay,
@@ -913,6 +931,7 @@ function appendLivePacket(live, packet) {
   live.memory = packet.memory;
   for (const snapshot of packet.frames) {
     const previous = live.frames.at(-1);
+    snapshot.navigation = packet.navigation ?? previous?.navigation ?? live.navigation;
     if (snapshot.tick === previous?.tick) {
       if (previous.relocated) snapshot.relocated = [...new Set([...previous.relocated, ...(snapshot.relocated ?? [])])];
       snapshot.substeps ??= previous.substeps;
@@ -2004,6 +2023,7 @@ miniCanvas.onpointerdown = event => {
   draw();
 };
 miniCanvas.oncontextmenu = event => { if (mode === 'rts') event.preventDefault(); };
+$('show-rts-navigation').onchange = () => { refreshControls(); draw(); };
 for (const [id, key] of Object.entries(parameterInputs)) {
   const input = $(id);
   const apply = () => {
