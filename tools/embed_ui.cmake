@@ -1,5 +1,5 @@
 function(pathlab_embed_ui root output)
-    file(WRITE "${output}" "#pragma once\n#include <cstddef>\n#include <string_view>\nnamespace embedded {\n")
+    file(WRITE "${output}" "// Copyright (c) 2026 liulikui (original author of PathLab)\n// SPDX-License-Identifier: BSD-3-Clause\n\n#pragma once\n#include <cstddef>\n#include <string_view>\nnamespace embedded {\n")
     set(entries "")
     set(index 0)
     foreach(path IN ITEMS

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 liulikui (original author of PathLab)
+// SPDX-License-Identifier: BSD-3-Clause
+
 #ifndef PATHLAB_LAB_TASKS_H
 #define PATHLAB_LAB_TASKS_H
 
