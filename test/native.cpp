@@ -922,6 +922,21 @@ void hierarchical_portal_shortcut_test() {
     }
 }
 
+void check_push_sweep(Point a, Point a_next, int a_side, Point b, Point b_next, int b_side) {
+    for (const auto fraction : {1, 2, 3, 4}) {
+        const auto bounds = [fraction](Point start, Point end, int side) {
+            const int low = 4 * ((side - 1) / 2);
+            return Point{(4 - fraction) * start.x + fraction * end.x - low,
+                         (4 - fraction) * start.y + fraction * end.y - low};
+        };
+        const auto first = bounds(a, a_next, a_side);
+        const auto second = bounds(b, b_next, b_side);
+        require(first.x + 4 * a_side <= second.x || second.x + 4 * b_side <= first.x ||
+                first.y + 4 * a_side <= second.y || second.y + 4 * b_side <= first.y,
+                "Push overlapped the swept footprints");
+    }
+}
+
 void sc2_push_test() {
     const auto run = [](int mover_side, int blocker_side, bool expect_push,
                         RtsAlgorithm algorithm = RtsAlgorithm::astar, bool corridor = false) {
@@ -953,18 +968,7 @@ void sc2_push_test() {
                 require(*blocker.pushed_by == 1, "Unexpected pushing unit");
                 pushed = true;
             }
-            for (const auto fraction : {1, 2, 3, 4}) {
-                const auto bounds = [fraction](Point start, Point end, int side) {
-                    const int low = 4 * ((side - 1) / 2);
-                    return Point{(4 - fraction) * start.x + fraction * end.x - low,
-                                 (4 - fraction) * start.y + fraction * end.y - low};
-                };
-                const auto first = bounds(a, mover.unit.position, mover_side);
-                const auto second = bounds(b, blocker.unit.position, blocker_side);
-                require(first.x + 4 * mover_side <= second.x || second.x + 4 * blocker_side <= first.x ||
-                        first.y + 4 * mover_side <= second.y || second.y + 4 * blocker_side <= first.y,
-                        "Push overlapped the swept footprints");
-            }
+            check_push_sweep(a, mover.unit.position, mover_side, b, blocker.unit.position, blocker_side);
             trace.push_back(map.grid().id(mover.unit.position));
             trace.push_back(map.grid().id(blocker.unit.position));
         }
@@ -984,6 +988,40 @@ void sc2_push_test() {
     for (const auto algorithm : {RtsAlgorithm::dijkstra, RtsAlgorithm::jps, RtsAlgorithm::flow,
                                  RtsAlgorithm::hpa, RtsAlgorithm::mma}) run(3, 1, true, algorithm, true);
     run(3, 1, false, RtsAlgorithm::hpa, true);
+
+    // A five-wide front hits several units at once, with no gaps between rows.
+    RtsMap map(44, 25);
+    std::vector<Unit> units{{1, {5, 12}, Layer::ground, 0, 5}};
+    for (int x = 15; x <= 17; ++x) for (int y = 9; y <= 15; ++y)
+        units.push_back({int(units.size()) + 1, {x, y}, Layer::ground, 0, 1});
+    RtsOptions options;
+    options.movement = RtsMovement::sc2_push;
+    options.shared_unit_occupancy = true;
+    Squad crowd(map, units, options);
+    crowd.command({36, 12}, {1});
+    std::set<int> yielded;
+    for (int tick = 0; tick < 80; ++tick) {
+        std::vector<Point> before;
+        for (const auto& state : crowd.units()) before.push_back(state.unit.position);
+        crowd.step();
+        const auto& after = crowd.units();
+        require(after[0].unit.position.y == 12, "Wide mover detoured around a pushable crowd");
+        for (std::size_t i = 0; i < after.size(); ++i) {
+            if (after[i].pushed_by == 1) yielded.insert(after[i].unit.id);
+            for (std::size_t j = 0; j < i; ++j) {
+                check_push_sweep(before[i], after[i].unit.position, units[i].footprint_side,
+                                 before[j], after[j].unit.position, units[j].footprint_side);
+            }
+        }
+    }
+    require(crowd.units()[0].unit.position.x == 36 && yielded.size() >= 15,
+            "Wide mover failed to push through three packed ranks");
+
+    Squad landing(map, units, options);
+    landing.command({16, 12}, {1});
+    for (int tick = 0; tick < 50; ++tick) landing.step();
+    require(map.grid().id(landing.units()[0].unit.position) == map.grid().id({16, 12}),
+            "An idle crowd diverted a pushable landing slot");
 }
 
 void lockstep_hash_test() {

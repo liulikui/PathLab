@@ -415,7 +415,7 @@ private:
     RtsOptions options_;
     std::size_t occupancy_group(Layer layer) const noexcept;
     const detail::TerrainGraph& static_graph(const Unit& unit) const;
-    detail::TerrainGraph movement_graph(const UnitState& state, const UnitState* yielding = nullptr) const;
+    detail::TerrainGraph movement_graph(const UnitState& state) const;
     bool occupied_cell(Layer layer, Cell cell) const noexcept;
     void mark_occupancy(const Unit& unit, bool occupied);
     bool try_push(std::size_t index, const std::vector<Point>& previous);

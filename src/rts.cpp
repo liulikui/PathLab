@@ -140,11 +140,10 @@ public:
         static_steps_ = std::move(steps);
     }
 
-    TerrainGraph with_occupancy(const detail::Buffer<std::uint64_t, MemoryKind::occupancy>& occupancy, const Unit& own, const Unit* yielding) const {
+    TerrainGraph with_occupancy(const detail::Buffer<std::uint64_t, MemoryKind::occupancy>& occupancy, const Unit& own) const {
         auto view = *this;
         view.occupancy_ = &occupancy;
         view.own_ = footprint(own);
-        if (yielding) view.yielding_ = footprint(*yielding);
         return view;
     }
     bool permits_step(Cell from, Point p, int dx, int dy) const noexcept {
@@ -189,7 +188,7 @@ private:
         const int i = (dy + 1) * 3 + dx + 1;
         return static_cast<std::uint8_t>(1u << (i > 4 ? i - 1 : i));
     }
-    bool excluded(Point p) const { return own_.contains(p) || yielding_.contains(p); }
+    bool excluded(Point p) const { return own_.contains(p); }
     bool blocked(Cell cell) const noexcept {
         const auto& tile = (*tiles_)[cell];
         return (layer_ == Layer::ground ? tile.ground : tile.air) ||
@@ -215,7 +214,7 @@ private:
     std::shared_ptr<const Grid> static_centers_;
     std::shared_ptr<const detail::Buffer<std::uint8_t, MemoryKind::terrain>> static_steps_;
     const detail::Buffer<std::uint64_t, MemoryKind::occupancy>* occupancy_ = nullptr;
-    Footprint own_, yielding_;
+    Footprint own_;
     Layer layer_;
     int low_, high_;
     bool flat_;
@@ -877,15 +876,20 @@ void Squad::plan(const std::vector<std::int32_t>& selected_ids) {
     command_revision_ = map_.revision();
     prepare_navigation();
     std::array<std::set<Cell>, 2> claimed;
+    std::array<std::map<Cell, const Unit*>, 2> idle_occupants;
     const std::unordered_set<std::int32_t> chosen(selected_ids.begin(), selected_ids.end());
     const auto selected = [&](const auto& state) {
         return state.target && chosen.count(state.unit.id);
     };
     for (const auto& state : units_) {
         if (selected(state) || std::find(pending_plans_.begin(), pending_plans_.end(), state.unit.id) != pending_plans_.end()) continue;
-        auto& layer_claims = claimed[occupancy_group(state.unit.layer)];
+        const auto group = occupancy_group(state.unit.layer);
         const auto cells = map_.footprint_cells_side(state.goal.value_or(state.unit.position), unit_side(state.unit));
-        layer_claims.insert(cells.begin(), cells.end());
+        if (options_.movement == RtsMovement::sc2_push && !state.goal && !state.target) {
+            for (auto cell : cells) idle_occupants[group].emplace(cell, &state.unit);
+        } else {
+            claimed[group].insert(cells.begin(), cells.end());
+        }
     }
     std::vector<UnitState*> moving;
     for (auto& state : units_) if (selected(state)) moving.push_back(&state);
@@ -905,7 +909,8 @@ void Squad::plan(const std::vector<std::int32_t>& selected_ids) {
         const auto target_id = grid.id(*state.target);
         const auto& unit = state.unit;
         const auto* graph = &static_graph(unit);
-        auto& layer_claims = claimed[occupancy_group(unit.layer)];
+        const auto group = occupancy_group(unit.layer);
+        auto& layer_claims = claimed[group];
         const auto* index = hierarchical() ? indexes_.at({unit.layer, unit_side(unit)}).get() : nullptr;
         using Candidate = std::tuple<Cost, std::int64_t, Cell>;
         const Candidate none{infinite_cost, 0, no_cell};
@@ -925,7 +930,12 @@ void Squad::plan(const std::vector<std::int32_t>& selected_ids) {
             const int low = (unit_side(unit) - 1) / 2 + padding, high = unit_side(unit) / 2 + padding;
             for (int y = std::max(0, point.y - low); y <= std::min(grid.height() - 1, point.y + high); ++y) {
                 for (int x = std::max(0, point.x - low); x <= std::min(grid.width() - 1, point.x + high); ++x) {
-                    if (layer_claims.count(grid.id({x, y}))) return false;
+                    const auto cell = grid.id({x, y});
+                    if (layer_claims.count(cell)) return false;
+                    const auto occupant = idle_occupants[group].find(cell);
+                    if (occupant != idle_occupants[group].end() &&
+                        (grid.id(point) != target_id || occupant->second->layer != unit.layer ||
+                         unit_side(*occupant->second) >= unit_side(unit))) return false;
                 }
             }
             return true;
@@ -1557,9 +1567,8 @@ const TerrainGraph& Squad::static_graph(const Unit& unit) const {
     return *static_graphs_.at({unit.layer, unit_side(unit)});
 }
 
-TerrainGraph Squad::movement_graph(const UnitState& state, const UnitState* yielding) const {
-    return static_graph(state.unit).with_occupancy(occupied_[occupancy_group(state.unit.layer)], state.unit,
-                                                  yielding ? &yielding->unit : nullptr);
+TerrainGraph Squad::movement_graph(const UnitState& state) const {
+    return static_graph(state.unit).with_occupancy(occupied_[occupancy_group(state.unit.layer)], state.unit);
 }
 
 bool Squad::occupied_cell(Layer layer, Cell cell) const noexcept {
@@ -1583,76 +1592,121 @@ void Squad::mark_occupancy(const Unit& unit, bool occupied) {
 bool Squad::try_push(std::size_t index, const std::vector<Point>& previous) {
     auto& mover = units_[index];
     const auto& unit = mover.unit;
-    const Point next = mover.path.front();
-    const auto& grid = map_.grid();
-    std::size_t blocker_index = units_.size();
-    for (std::size_t i = 0; i < units_.size(); ++i) {
-        const auto& other = units_[i];
-        if (i == index || occupancy_group(other.unit.layer) != occupancy_group(unit.layer) ||
-            !swept_overlap(unit, next, other.unit, previous[i])) continue;
-        if (blocker_index != units_.size()) return false;
-        blocker_index = i;
-    }
-    if (blocker_index == units_.size()) return false;
-    auto& blocker = units_[blocker_index];
-    const int mass = unit_side(unit) * unit_side(unit);
-    const int resistance = unit_side(blocker.unit) * unit_side(blocker.unit);
-    const bool idle = !blocker.goal || grid.id(*blocker.goal) == grid.id(blocker.unit.position);
-    if (blocker.unit.layer != unit.layer || blocker.pushed_by ||
-        grid.id(blocker.unit.position) != grid.id(previous[blocker_index]) ||
-        (mass <= resistance && !(mass == resistance && resistance <= 4 && idle))) return false;
+    const auto start = unit.position;
+    const auto next = mover.path.front();
+    if (!permits(static_graph(unit), start, next)) return false;
 
-    const auto mover_graph = movement_graph(mover, &blocker);
-    const auto edges = mover_graph.neighbors(grid.id(unit.position));
-    if (std::none_of(edges.begin(), edges.end(), [&](Edge edge) { return edge.cell == grid.id(next); })) return false;
-    const auto yield_graph = movement_graph(blocker, &mover);
-    const auto lateral = [&](Point point) {
-        const int center_offset = (unit_side(blocker.unit) % 2 == 0) - (unit_side(unit) % 2 == 0);
-        const int dx = 2 * (point.x - unit.position.x) + center_offset;
-        const int dy = 2 * (point.y - unit.position.y) + center_offset;
-        return std::abs((next.x - unit.position.x) * dy - (next.y - unit.position.y) * dx);
+    const auto& grid = map_.grid();
+    const int side = unit_side(unit);
+    const auto can_yield = [&](std::size_t i) {
+        const auto& other = units_[i];
+        const int size = unit_side(other.unit);
+        const bool idle = !other.goal || grid.id(*other.goal) == grid.id(other.unit.position);
+        return other.unit.layer == unit.layer && !other.pushed_by &&
+               grid.id(previous[i]) == grid.id(other.unit.position) &&
+               (size < side || (size == side && side <= 2 && idle));
     };
-    const auto old = blocker.unit.position;
-    const auto candidates = yield_graph.neighbors(grid.id(old));
-    std::optional<std::tuple<int, Cost, Cell>> best;
-    for (const auto edge : candidates) {
-        const auto destination = grid.point(edge.cell);
-        auto shifted = blocker.unit;
-        shifted.position = destination;
-        bool clear = true;
-        for (std::size_t j = 0; j < units_.size(); ++j) {
-            if (j == index || j == blocker_index ||
-                occupancy_group(units_[j].unit.layer) != occupancy_group(blocker.unit.layer)) continue;
-            if (swept_overlap(blocker.unit, destination, units_[j].unit, previous[j])) {
-                clear = false;
-                break;
-            }
-        }
-        if (!clear) continue;
-        const bool advance = !swept_overlap(unit, next, shifted, old);
-        const bool aside = lateral(destination) > lateral(old);
-        if (!advance && (!aside || swept_overlap(unit, unit.position, shifted, old))) continue;
-        const auto candidate = std::make_tuple(aside ? (advance ? 0 : 1) : 2, edge.cost, edge.cell);
-        if (!best || candidate < *best) best = candidate;
+    const auto lateral = [&](std::size_t i, Point p) {
+        const int offset = (unit_side(units_[i].unit) % 2 == 0) - (side % 2 == 0);
+        return std::abs((next.x - start.x) * (2 * (p.y - start.y) + offset) -
+                        (next.y - start.y) * (2 * (p.x - start.x) + offset));
+    };
+
+    std::vector<std::size_t> blockers, neighbors;
+    std::vector<Point> ends;
+    ends.reserve(units_.size());
+    for (std::size_t i = 0; i < units_.size(); ++i) {
+        const auto& other = units_[i].unit;
+        ends.push_back(other.position);
+        if (i == index || occupancy_group(other.layer) != occupancy_group(unit.layer)) continue;
+        neighbors.push_back(i);
+        if (!swept_overlap(unit, next, other, previous[i])) continue;
+        if (!can_yield(i)) return false;
+        blockers.push_back(i);
     }
-    if (!best) return false;
-    const bool advance = std::get<0>(*best) != 1;
-    mark_occupancy(blocker.unit, false);
-    if (advance) mark_occupancy(mover.unit, false);
-    measured(blocker, tick_, options_.profile_timeline, "movement / yield", [&] {
-        blocker.unit.position = grid.point(std::get<2>(*best));
-        blocker.pushed_by = unit.id;
-        blocker.path.clear();
-        repairs_.erase(blocker.unit.id);
-        return true;
+    if (blockers.empty()) return false;
+    // Move the outside of the row first so inner units can follow it sideways.
+    std::stable_sort(blockers.begin(), blockers.end(), [&](auto a, auto b) {
+        return lateral(a, ends[a]) > lateral(b, ends[b]);
     });
+
+    std::vector<std::size_t> shifted;
+    for (auto i : blockers) {
+        const auto& blocker = units_[i].unit;
+        const auto old = blocker.position;
+        if (grid.id(ends[i]) != grid.id(old)) continue;
+        const auto edges = static_graph(blocker).neighbors(grid.id(old));
+        std::vector<std::tuple<int, Cost, Cell>> candidates;
+        for (const auto edge : edges) {
+            const auto p = grid.point(edge.cell);
+            if (detail::swept_grid_overlap(start, start, side, old, p, unit_side(blocker))) continue;
+            const bool advance = !detail::swept_grid_overlap(start, next, side, old, p, unit_side(blocker));
+            const bool aside = lateral(i, p) > lateral(i, old);
+            if (advance || aside) candidates.emplace_back(aside ? (advance ? 0 : 1) : 2, edge.cost, edge.cell);
+        }
+        std::sort(candidates.begin(), candidates.end());
+        for (const auto& candidate : candidates) {
+            const auto p = grid.point(std::get<2>(candidate));
+            const int dx = p.x - old.x, dy = p.y - old.y;
+            // Propagate this one-cell displacement through a bounded local chain.
+            // Until the whole chain fits, ends still describes the last valid plan.
+            std::vector<std::size_t> chain{i};
+            bool clear = true;
+            for (std::size_t k = 0; clear && k < chain.size(); ++k) {
+                const auto& member = units_[chain[k]].unit;
+                const auto from = member.position;
+                const Point to{from.x + dx, from.y + dy};
+                if (!permits(static_graph(member), from, to) ||
+                    detail::swept_grid_overlap(start, start, side, from, to, unit_side(member))) {
+                    clear = false;
+                    break;
+                }
+                for (auto j : neighbors) {
+                    // Chain members translate together and retain their original separation.
+                    const auto& other = units_[j].unit;
+                    if (!detail::swept_grid_overlap(from, to, unit_side(member), previous[j], ends[j], unit_side(other))) continue;
+                    if (std::find(chain.begin(), chain.end(), j) != chain.end()) continue;
+                    if (!can_yield(j) || grid.id(ends[j]) != grid.id(other.position) ||
+                        chain.size() >= static_cast<std::size_t>(2 * side + 1)) {
+                        clear = false;
+                        break;
+                    }
+                    chain.push_back(j);
+                }
+            }
+            if (!clear) continue;
+            for (auto j : chain) {
+                ends[j].x += dx;
+                ends[j].y += dy;
+                shifted.push_back(j);
+            }
+            break;
+        }
+    }
+    if (shifted.empty()) return false;
+    const bool advance = std::none_of(neighbors.begin(), neighbors.end(), [&](auto j) {
+        return detail::swept_grid_overlap(start, next, side, previous[j], ends[j], unit_side(units_[j].unit));
+    });
+    // Vacate every old footprint before writing any new one (neighbors may follow each other).
+    for (auto j : shifted) mark_occupancy(units_[j].unit, false);
+    if (advance) mark_occupancy(unit, false);
+    for (auto j : shifted) {
+        auto& blocker = units_[j];
+        measured(blocker, tick_, options_.profile_timeline, "movement / yield", [&] {
+            blocker.unit.position = ends[j];
+            blocker.pushed_by = unit.id;
+            blocker.path.clear();
+            repairs_.erase(blocker.unit.id);
+            mark_occupancy(blocker.unit, true);
+            return true;
+        });
+    }
     if (advance) {
         mover.unit.position = next;
         mover.next_move_tick = tick_ + unit.move_interval;
         mover.path.erase(mover.path.begin());
+        mark_occupancy(unit, true);
     }
-    mark_occupancy(blocker.unit, true);
-    if (advance) mark_occupancy(mover.unit, true);
     return true;
 }
 
