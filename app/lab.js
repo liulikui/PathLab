@@ -38,7 +38,18 @@ for (const button of choices) {
 
 fetch('/api/session')
   .then(response => response.ok ? response.json() : null)
-  .then(session => { if (session?.desktop) $('exit-app').hidden = false; })
+  .then(session => {
+    if (session?.desktop) $('exit-app').hidden = false;
+    if (!session?.version) return;
+    $('app-version').textContent = session.version;
+    if (/^[0-9a-f]{7,64}$/i.test(session.commit)) {
+      const link = $('app-commit');
+      link.textContent = session.commit.slice(0, 7);
+      link.href = 'https://github.com/liulikui/PathLab/commit/' + session.commit;
+      link.title = '在 GitHub 查看此提交';
+      link.hidden = false;
+    }
+  })
   .catch(() => {});
 
 $('exit-app').onclick = async () => {

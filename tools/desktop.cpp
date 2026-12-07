@@ -10,6 +10,7 @@
 #include "lab_tasks.h"
 #include "lockstep.h"
 #include "pathlab_ui.h"
+#include "pathlab/pathlab.h"
 
 #include <atomic>
 #include <charconv>
@@ -394,7 +395,11 @@ void serve_request(SOCKET client, Session& session) {
         return respond(client, "403 Forbidden", plain, "仅接受当前本地会话的请求。");
     }
     if (request.method == "GET") {
-        if (request.path == "/api/session") return respond(client, "200 OK", json, "{\"desktop\":true}");
+        if (request.path == "/api/session") {
+            const auto info = std::string("{\"desktop\":true,\"version\":\"") + pl_version() +
+                "\",\"commit\":\"" + pl_commit_sha() + "\"}";
+            return respond(client, "200 OK", json, info);
+        }
         if (request.path == "/") request.path = "/app/index.html";
         for (const auto& asset : embedded::assets) {
             if (request.path == asset.path) {

@@ -153,7 +153,16 @@ createServer(async (req, res) => {
     return;
   }
   if (pathname === '/api/session') {
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"desktop":false}');
+    const send = info => res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      .end(JSON.stringify({ desktop: false, ...info }));
+    if (!worker) return send({});
+    const child = execFile(worker, ['--version'], { timeout: 3000, maxBuffer: 1024, windowsHide: true },
+      (error, output) => {
+        const [version, commit] = output.trim().split(/\s+/);
+        send(error ? {} : { version, commit });
+      });
+    child.stdin.on('error', () => {});
+    child.stdin.end();
     return;
   }
   if (pathname === '/api/lab') {

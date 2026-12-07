@@ -7,6 +7,11 @@
 
 namespace pl = pathlab;
 
+const char* pathlab::version() noexcept { return PATHLAB_VERSION_STRING; }
+const char* pathlab::commit_sha() noexcept { return PATHLAB_COMMIT_SHA; }
+const char* pl_version(void) { return pathlab::version(); }
+const char* pl_commit_sha(void) { return pathlab::commit_sha(); }
+
 struct pl_grid { pl::Grid value; };
 struct pl_result { pl::SearchResult value; };
 struct pl_hierarchy { pl::Hierarchy value; };

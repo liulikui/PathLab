@@ -1,6 +1,8 @@
 #ifndef PATHLAB_PATHLAB_H
 #define PATHLAB_PATHLAB_H
 
+#include "pathlab/version.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +11,9 @@ extern "C" {
 #endif
 
 typedef struct pl_grid pl_grid;
+/* Version and source revision of the linked library. Static strings, do not free. */
+const char* pl_version(void);
+const char* pl_commit_sha(void);
 typedef struct pl_result pl_result;
 typedef struct pl_hierarchy pl_hierarchy;
 typedef struct pl_rts_map pl_rts_map;

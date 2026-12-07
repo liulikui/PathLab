@@ -1,4 +1,5 @@
 #include "demo.h"
+#include "pathlab/pathlab.h"
 
 #include <exception>
 #include <iostream>
@@ -11,6 +12,10 @@
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--version") {
+        std::cout << pl_version() << ' ' << pl_commit_sha() << '\n';
+        return 0;
+    }
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1) return 1;
 #endif

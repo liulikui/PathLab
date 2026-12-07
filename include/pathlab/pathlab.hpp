@@ -1,5 +1,6 @@
 #pragma once
 #include "pathlab/memory.hpp"
+#include "pathlab/version.h"
 
 #include <array>
 #include <cstdint>
@@ -14,6 +15,9 @@
 #include <vector>
 
 namespace pathlab {
+// Version and source revision of the linked library. Both have static lifetime.
+const char* version() noexcept;
+const char* commit_sha() noexcept;
 namespace detail { class JumpSearch; class TerrainGraph; }
 
 using Cell = std::int32_t;

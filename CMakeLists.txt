@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(PathLab VERSION 0.2.0 LANGUAGES C CXX)
+include(cmake/revision.cmake)
+project(PathLab VERSION 1.0.${pathlab_revision} LANGUAGES C CXX)
+configure_file(cmake/version.h.in generated/pathlab/version.h @ONLY)
 
 include(GNUInstallDirs)
 include(CTest)
@@ -11,6 +13,7 @@ add_library(pathlab src/grid.cpp src/search.cpp src/incremental.cpp src/cpd.cpp 
 add_library(PathLab::pathlab ALIAS pathlab)
 target_compile_features(pathlab PUBLIC cxx_std_17)
 target_include_directories(pathlab PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 set_target_properties(pathlab PROPERTIES CXX_EXTENSIONS OFF WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -40,6 +43,7 @@ install(TARGETS pathlab EXPORT PathLabTargets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/pathlab/version.h" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pathlab)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/licenses/PathLab)
 install(EXPORT PathLabTargets FILE PathLabConfig.cmake NAMESPACE PathLab::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PathLab)

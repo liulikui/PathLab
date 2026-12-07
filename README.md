@@ -176,6 +176,10 @@ C++ 可用 `Hierarchy` 创建 HPA* 或 MMA 索引，用 `AnnotatedHierarchy` 创
 
 安装会导出头文件和 `PathLab::pathlab`。Windows 默认生成静态 `pathlab.lib`。第三方 CMake 工程可用 `-DCMAKE_PREFIX_PATH=<安装目录>` 指向安装位置。C 调用方也应启用 CXX，以链接 C++ 运行库。
 
+版本号格式为 `1.0.<提交数>`，末段取构建时的 `git rev-list --count HEAD`。两个公共头文件都提供 `PATHLAB_VERSION_STRING`、`PATHLAB_VERSION_MAJOR`、`PATHLAB_VERSION_MINOR`、`PATHLAB_VERSION_COMMIT` 和 `PATHLAB_COMMIT_SHA`。查询已链接库时，C 使用 `pl_version()` 和 `pl_commit_sha()`，C++ 使用 `pathlab::version()` 和 `pathlab::commit_sha()`。界面顶部的短 SHA 链接到对应的 GitHub 提交。
+
+从浅克隆或不含 Git 历史的源码包构建时，可在 CMake 配置阶段传入 `-DPATHLAB_COMMIT_COUNT=<完整提交数>` 和 `-DPATHLAB_COMMIT_SHA=<提交 SHA>`。无法取得提交数时使用 `1.0.0`，缺少 SHA 时接口返回 `unknown`。
+
 ```cmake
 find_package(PathLab CONFIG REQUIRED)
 target_link_libraries(your_target PRIVATE PathLab::pathlab)

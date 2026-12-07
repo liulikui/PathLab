@@ -32,6 +32,8 @@ button:disabled { opacity: .42; cursor: default; }
 }
 .brand strong { display: block; font-size: 17px; letter-spacing: .02em; }
 .brand div span { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+#app-version { font-weight: 500; }
+#app-commit { color: inherit; }
 .modes { display: flex; gap: 3px; border: 1px solid var(--line); background: #0e171c; padding: 2px; border-radius: 9px; }
 .modes button { min-height: 30px; padding: 0 17px; background: transparent; border-color: transparent; font-size: 13px; color: var(--muted); }
 .modes button[aria-pressed="true"] { color: var(--accent); border-color: #315951; background: #1a3434; }
